@@ -9,8 +9,9 @@
 #  系统：Debian / Ubuntu / Alpine（OpenRC）/ CentOS 系
 # =============================================================
 set -o pipefail
+export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:$PATH"   # cron 里 PATH 很短，找不到 nft / ufw / rc-service 等
 
-ONEKEY_VER="1.4.0"
+ONEKEY_VER="1.4.1"
 # 一键安装时脚本会从这里下载自己，安装成 onekey 命令
 SCRIPT_URL="${ONEKEY_URL:-https://raw.githubusercontent.com/Aurivian11/onekey/main/install.sh}"
 
@@ -229,6 +230,7 @@ Wants=network-online.target
 ExecStart=$cmd
 Restart=on-failure
 RestartSec=3
+SuccessExitStatus=143
 LimitNOFILE=1048576
 ${log:+StandardOutput=append:$log}
 ${log:+StandardError=append:$log}
@@ -500,16 +502,20 @@ cert_cron_set() {   # cert_cron_set on|off
   else printf '%s\n' "$cur" | sed '/^$/d' | crontab -; fi
 }
 cert_cron() {
-  ca_cert || return 0
+  ca_mode && cert_needed || return 0
   cert_sync
-  local m; m=$(cert_main)
-  hub_managed "$m" || legacy_own "$m" || return 0   # 别的程序（如 3x-ui）的证书由它自己续签
-  local need=172800; [[ $CERT_MODE == domain ]] && need=1728000   # IP 证书剩 2 天、域名证书剩 20 天
-  cert_ok_for "$need" && return 0
-  echo "[$(date '+%F %T')] 证书 $(cert_expiry) 到期，自动续签没成功，重新申请" >>"$ACME_LOG"
-  if ! $ACME --renew -d "$m" --ecc --force >>"$ACME_LOG" 2>&1; then
-    NONINT=1 set_cert "$CERT_MODE" "$CERT_DOMAIN" >>"$ACME_LOG" 2>&1 && cert_apply >/dev/null 2>&1
+  local m need=172800; m=$(cert_main)
+  [[ $CERT_MODE == domain ]] && need=1728000   # IP 证书剩 2 天、域名证书剩 20 天
+  ca_cert && cert_ok_for "$need" && return 0
+  if hub_managed "$m" || legacy_own "$m"; then
+    echo "[$(date '+%F %T')] 证书 $(cert_expiry) 到期，自动续签没成功，重新申请" >>"$ACME_LOG"
+    if $ACME --renew -d "$m" --ecc --force >>"$ACME_LOG" 2>&1; then cert_sync; ca_cert && cert_ok_for 0 && return 0; fi
+  elif acme_conf "$m" >/dev/null && ca_cert && cert_ok_for 0; then
+    return 0   # 沿用的别的程序（如 3x-ui）的证书：它还在管理、还没过期，由它续签
+  else
+    echo "[$(date '+%F %T')] 沿用的证书不见了 / 过期了 / 没有程序续签了，onekey 自己申请" >>"$ACME_LOG"
   fi
+  NONINT=1 set_cert "$CERT_MODE" "$CERT_DOMAIN" >>"$ACME_LOG" 2>&1 && QUIET_SUB=1 cert_apply >/dev/null 2>&1
   cert_sync
 }
 
@@ -662,8 +668,20 @@ acme_issue() {   # acme_issue ip|domain 名字... -> 申请成功后装到 $HUB/
   rm -rf "$td"
   $ACME --install-cert -d "$m" --ecc --key-file "$HUB/$m/key.pem" --fullchain-file "$HUB/$m/cert.pem" \
     --reloadcmd "$HUB/reload.sh $m" >>"$ACME_LOG" 2>&1
-  chmod 644 "$HUB/$m/cert.pem"; chmod 600 "$HUB/$m/key.pem"
-  [[ -s $HUB/$m/cert.pem && -s $HUB/$m/key.pem ]]
+  chmod 644 "$HUB/$m/cert.pem" 2>/dev/null; chmod 600 "$HUB/$m/key.pem" 2>/dev/null
+  [[ -s $HUB/$m/cert.pem && -s $HUB/$m/key.pem ]] && return 0
+  [[ $existed == 0 ]] && { acme_forget "$m"; rm -rf "${HUB:?}/$m"; }
+  return 1
+}
+socat_install() {   # HTTPS 订阅要用 socat（沿用别的程序的证书时可能还没装）
+  command -v socat >/dev/null 2>&1 && return 0
+  case $PKG in
+    apt) DEBIAN_FRONTEND=noninteractive apt-get install -y -qq socat >/dev/null 2>&1 \
+           || { apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq socat >/dev/null; } ;;
+    apk) apk add --no-cache socat >/dev/null ;;
+    dnf|yum) $PKG install -y -q socat >/dev/null ;;
+  esac
+  command -v socat >/dev/null 2>&1
 }
 
 cert_ip() {   # IP 证书：按「IP 设置」申请；IPv4+IPv6 一起申请失败时，再分别单独试；本机已有能用的就沿用
@@ -1457,6 +1475,7 @@ sub_enable() {
     open_port "$port" tcp
   fi
   sub_cert || yellow "没拿到 IP 证书，订阅先用 HTTP（TCP 80 或 443 能从外网访问后，再运行 onekey sub 会自动改成 HTTPS）"
+  ca_cert && { socat_install || yellow "socat 安装失败，订阅先用 HTTP"; }
   gen_clients
   sub_service || { red "订阅服务启动失败"; return 1; }
   green "订阅已开启（地址里带随机密钥$(sub_https && echo "，HTTPS 加密")）"
@@ -1642,7 +1661,8 @@ status() {
   echo "IP 设置：节点地址 $(link_label)，出站 $(out_label)"
   if [[ -n $CERT_MODE ]]; then
     if [[ -s $CERT_DIR/cert.pem ]]; then echo "证书：$(cert_label)$( [[ $CERT_MODE != self ]] && echo "，到期 $(cert_expiry)")"
-    else echo "证书：没有协议在用，已停止续签（再装 Hysteria2 / TUIC / AnyTLS 时自动申请）"; fi
+    elif ca_mode && cert_needed; then red "证书：文件不见了，每小时的检查会自动重新申请（也可在主菜单 11 手动申请）"
+    else echo "证书：没有协议在用，已停止续签（再装 Hysteria2 / TUIC / AnyTLS 或开订阅时自动申请）"; fi
   fi
   local hr; hr=$(hop_range); [[ -n $hr ]] && echo "Hysteria2 端口跳跃：UDP $hr"
   sub_on && echo "订阅：$(sub_https && echo HTTPS || echo HTTP)"
@@ -1756,7 +1776,7 @@ usage() {
       onekey rebuild         按当前规则重新生成内核配置（升级脚本后用）
       onekey ip [both|4|6]   节点链接用 IPv4+IPv6 / 只用 IPv4 / 只用 IPv6
       onekey ip out <auto|prefer4|prefer6|only4|only6>  出站 IP 优先级
-      onekey cert            查看证书（Hysteria2 / TUIC / AnyTLS 用）
+      onekey cert            查看证书（Hysteria2 / TUIC / AnyTLS 和 HTTPS 订阅用）
       onekey cert ip         换成 IP 证书（Let's Encrypt，自动续签）
       onekey cert domain <域名>  换成域名证书
       onekey cert self       换成自签证书
@@ -1789,7 +1809,7 @@ case $1 in
           domain)  set_cert domain "$3" && cert_apply ;;
           renew)   cert_renew ;;
           reload)  cert_reload ;;   # acme.sh 续签后调用
-          cron)    cert_cron ;;     # 每天的兜底检查
+          cron)    cert_cron ;;     # 每小时的兜底检查
           *) echo "证书：$(cert_label)$( [[ -s $CERT_DIR/cert.pem ]] && echo "    到期：$(cert_expiry)")"; cert_warn ;;
         esac ;;
   hop) case $2 in
