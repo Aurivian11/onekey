@@ -58,7 +58,8 @@ bash <(curl -Ls https://raw.githubusercontent.com/Aurivian11/onekey/main/install
 
 - Clash 配置自带「节点选择」「自动选择（测速择优）」两个分组，国内直连、国外走代理。
 - 订阅由服务器上的 busybox httpd 提供，地址带 32 位随机密钥；目录不可浏览，密钥错误返回 404。
-- **有 IP / 域名证书时订阅自动走 HTTPS**（socat 用同一张证书加密），传输中别人看不到节点密码；只有自签证书或没有证书时才是明文 HTTP。HTTP 和 HTTPS 切换时订阅地址会变，脚本会提示新地址。
+- **订阅默认走 HTTPS**：开订阅时如果还没有正式证书，会**自动申请 IP 证书**（本机已有 relay / 3x-ui 的证书就直接沿用），用 socat 加密，传输中别人看不到节点密码。只有证书申请不下来（TCP 80 和 443 都不通），或 Hysteria2 / TUIC / AnyTLS 用自签证书且你选择不换时，才是明文 HTTP。
+- 1.3.x 已经开着 HTTP 订阅的机器：升级后运行一次 `onekey sub` 就会改成 HTTPS（订阅地址会变，脚本会提示新地址）。
 - 订阅地址等于全部节点的密码，泄露后用「更换订阅地址」让旧地址失效。
 - 请用 mihomo 内核的 Clash（如 Clash Verge Rev），原版 Clash 不支持 REALITY / Hysteria2 / TUIC / AnyTLS。
 
@@ -101,7 +102,8 @@ bash <(curl -Ls https://raw.githubusercontent.com/Aurivian11/onekey/main/install
 
 - 域名证书和 IP 证书都用 [acme.sh](https://github.com/acmesh-official/acme.sh) 向 Let's Encrypt 申请。IP 证书是 Let's Encrypt 的短期证书（约 6 天），脚本设置为每 3 天自动续签一次，续签后自动重启内核和订阅服务；域名证书 90 天，到期前 30 天续签。
 - 申请时先用 **TCP 80** 验证；80 被占用或不通时自动改用 **TCP 443**（TLS-ALPN 验证）。哪种成功，以后续签就沿用哪种。两个端口都不行才会失败。
-- **双保险**：除了 acme.sh 自己的续签，脚本每天还会检查一次；IP 证书剩不到 2 天（域名证书剩不到 20 天）说明续签失败了，会自动按原类型重新申请。
+- **同一台机器共用一张证书**：机器上已经有能用的证书（onekey、[relay](https://github.com/Aurivian11/relay)、3x-ui 等用 acme.sh 申请的）就直接沿用，**不重复申请，也绝不改动别人的证书**。onekey / relay 自己申请的证书放在 `/etc/ipcert/`，续签后自动重启所有用到它的服务；只有两边都不用了才停止续签。沿用 3x-ui 等别的程序的证书时，由它负责续签，脚本每小时检查一次，发现证书换了就重启自己的服务。
+- **双保险**：除了 acme.sh 自己的续签，脚本每小时还会检查一次；自己管理的证书 IP 证书剩不到 2 天（域名证书剩不到 20 天）说明续签失败了，会自动按原类型重新申请。
 - **过期提醒**：证书 2 天内到期或已过期时，打开菜单、`onekey status`、`onekey cert` 都会显示红字警告和原因。
 - **不用就停**：删掉最后一个用证书的协议（并且订阅已关闭）时自动停止续签，不浪费 Let's Encrypt 的申请次数；以后再装 Hysteria2 / TUIC / AnyTLS 时按原来的类型自动重新申请，不再询问。
 - 节点地址设为 IPv4 + IPv6 时，IP 证书会同时包含两个 IP；IPv6 验证不通过时自动只申请 IPv4，此时 IPv6 链接会跳过证书验证。
@@ -232,7 +234,8 @@ bash test_links.sh
 | `onekey-xray` / `onekey-sb` / `onekey-snell` / `onekey-argo` / `onekey-sub` / `onekey-hop` | 系统服务 |
 | root 的 crontab | `onekey cert cron` 每天检查一次证书（只在用 IP / 域名证书时存在） |
 | `/etc/sysctl.d/99-onekey-tcp.conf` | TCP 调优参数 |
-| `/root/.acme.sh/` | acme.sh（IP / 域名证书的申请和续签；卸载时只删本脚本的证书记录，acme.sh 保留） |
+| `/etc/ipcert/` | onekey / relay 自己申请的证书（共用）和续签后的重启脚本；没有程序用了会自动删除 |
+| `/root/.acme.sh/` | acme.sh（证书的申请和续签；卸载时只删本脚本自己申请且没人再用的证书记录，acme.sh 和 3x-ui 等的证书不动） |
 
 ## 常见问题
 

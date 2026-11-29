@@ -10,7 +10,7 @@
 # =============================================================
 set -o pipefail
 
-ONEKEY_VER="1.3.5"
+ONEKEY_VER="1.4.0"
 # 一键安装时脚本会从这里下载自己，安装成 onekey 命令
 SCRIPT_URL="${ONEKEY_URL:-https://raw.githubusercontent.com/Aurivian11/onekey/main/install.sh}"
 
@@ -444,7 +444,7 @@ save_cert_env() {
 cert_label() {
   case $CERT_MODE in
     domain) echo "域名证书（$CERT_DOMAIN）" ;;
-    ip)     echo "IP 证书（${CERT_NAMES// / + }，自动续签）" ;;
+    ip)     echo "IP 证书（${CERT_NAMES// / + }，$(cert_src)）" ;;
     self)   echo "自签证书" ;;
     *)      echo "未设置" ;;
   esac
@@ -477,16 +477,22 @@ tls_opts() {   # tls_opts 主机 -> "SNI 跳过验证(1/0)"
   esac
 }
 
-cert_reload() {   # 证书换了以后重启用到证书的内核（acme.sh 续签后自动调用 onekey cert reload）
+cert_reload() {   # 证书换了以后重启用到证书的内核（续签后自动调用 onekey cert reload）
   has hy2 && [[ -f $XRAY_CONF ]] && svc restart onekey-xray
   { has tuic || has anytls; } && [[ -f $SB_CONF ]] && svc restart onekey-sb
   sub_on && ca_cert && svc restart onekey-sub   # HTTPS 订阅也要换上新证书
+  cert_fp >"$BASE/cert.fp" 2>/dev/null
   return 0
 }
+cert_fp() { [[ -s $CERT_DIR/cert.pem ]] && openssl x509 -noout -fingerprint -sha256 -in "$CERT_DIR/cert.pem" 2>/dev/null; }
+cert_sync() {   # 证书文件被续签换掉了就重启服务（沿用 3x-ui 等别的程序的证书时就靠这个）
+  ca_cert || return 0
+  local fp; fp=$(cert_fp) || return 0
+  [[ $fp == "$(cat "$BASE/cert.fp" 2>/dev/null)" ]] || cert_reload
+}
 
-# 每天检查一次（acme.sh 自己的续签之外再兜底）：证书快过期说明 acme.sh 续签失败了，
-# 这时按原类型重新申请（会依次试 80、443 端口），成功后重启内核、更新链接
-CRON_LINE="17 4 * * * $CMD cert cron >/dev/null 2>&1"
+# 每小时检查一次：①证书文件换了就重启服务 ②证书快过期（说明自动续签失败）就重新申请
+CRON_LINE="17 * * * * $CMD cert cron >/dev/null 2>&1"
 cert_cron_set() {   # cert_cron_set on|off
   command -v crontab >/dev/null 2>&1 || return 0
   local cur; cur=$(crontab -l 2>/dev/null | grep -vF "$CMD cert cron")
@@ -495,17 +501,117 @@ cert_cron_set() {   # cert_cron_set on|off
 }
 cert_cron() {
   ca_cert || return 0
+  cert_sync
+  local m; m=$(cert_main)
+  hub_managed "$m" || legacy_own "$m" || return 0   # 别的程序（如 3x-ui）的证书由它自己续签
   local need=172800; [[ $CERT_MODE == domain ]] && need=1728000   # IP 证书剩 2 天、域名证书剩 20 天
   cert_ok_for "$need" && return 0
-  echo "[$(date '+%F %T')] 证书 $(cert_expiry) 到期，acme.sh 没续签成功，重新申请" >>"$ACME_LOG"
-  NONINT=1 set_cert "$CERT_MODE" "$CERT_DOMAIN" >>"$ACME_LOG" 2>&1 && cert_apply >/dev/null 2>&1
+  echo "[$(date '+%F %T')] 证书 $(cert_expiry) 到期，自动续签没成功，重新申请" >>"$ACME_LOG"
+  if ! $ACME --renew -d "$m" --ecc --force >>"$ACME_LOG" 2>&1; then
+    NONINT=1 set_cert "$CERT_MODE" "$CERT_DOMAIN" >>"$ACME_LOG" 2>&1 && cert_apply >/dev/null 2>&1
+  fi
+  cert_sync
 }
 
-cert_release() {   # 没有东西用证书时停止续签；以后再需要时按原来的类型自动重新申请
+cert_release() {   # 没有东西用证书时停止续签（同一台机器上 relay 还在用的话证书会继续续签）
   ca_mode && ! cert_needed || return 0
-  acme_forget "$(cert_main)"; cert_cron_set off
-  rm -f "$CERT_DIR/cert.pem" "$CERT_DIR/key.pem"
-  yellow "已没有协议用到证书，停止向 Let's Encrypt 续签；以后再装 Hysteria2 / TUIC / AnyTLS 时会自动重新申请"
+  hub_leave "$(cert_main)"; cert_cron_set off
+  rm -f "$CERT_DIR/cert.pem" "$CERT_DIR/key.pem" "$BASE/cert.fp"
+  yellow "已没有协议用到证书，onekey 不再使用它；以后再装 Hysteria2 / TUIC / AnyTLS 或开订阅时会自动重新申请"
+}
+
+# ---------------- 共用证书（同一台机器上的 onekey、relay、3x-ui 等共用，不重复申请） ----------------
+# 本脚本申请的证书由 acme.sh 装到 /etc/ipcert/<IP或域名>/，续签后运行 hooks/ 里每个程序的重启命令；
+# 机器上已经有别的程序用 acme.sh 申请过同一个 IP / 域名的证书时，直接沿用它的证书文件，绝不改动它，
+# 由每小时的 cert cron 发现证书换了再重启自己的服务
+HUB=/etc/ipcert
+ME=onekey
+acme_conf() { local c; for c in "$ACME_HOME/${1}_ecc/$1.conf" "$ACME_HOME/$1/$1.conf"; do [[ -f $c ]] && { echo "$c"; return 0; }; done; return 1; }
+acme_paths() {   # acme_paths 名字 -> "证书 私钥"（acme.sh 记录的安装位置）
+  local c; c=$(acme_conf "$1") || return 1
+  ( Le_RealFullChainPath=""; Le_RealKeyPath=""; . "$c" >/dev/null 2>&1
+    [[ -n $Le_RealFullChainPath && -n $Le_RealKeyPath ]] && echo "$Le_RealFullChainPath $Le_RealKeyPath" )
+}
+hub_managed() { [[ $(acme_paths "$1" 2>/dev/null) == "$HUB/$1/cert.pem $HUB/$1/key.pem" ]]; }
+legacy_own() { [[ $(acme_paths "$1" 2>/dev/null) == "$CERT_DIR/cert.pem $CERT_DIR/key.pem" ]]; }   # 1.3.5 及以前直接装在本脚本目录
+cert_has() {   # cert_has 证书文件 名字...：证书包含全部名字
+  local f=$1 n; shift
+  for n in "$@"; do
+    if [[ $n =~ ^[0-9.]+$ || $n == *:* ]]; then openssl x509 -noout -checkip "$n" -in "$f" 2>/dev/null | grep -q "does match" || return 1
+    else openssl x509 -noout -checkhost "$n" -in "$f" 2>/dev/null | grep -q "does match" || return 1; fi
+  done
+}
+hub_find() {   # hub_find 名字... -> "证书 私钥"：机器上已有、还能用 2 天以上、包含全部名字的证书
+  local p c k; p=$(acme_paths "$1") || return 1
+  c=${p%% *}; k=${p#* }
+  [[ $c == "$CERT_DIR/cert.pem" ]] && return 1   # 自己的旧格式证书不算「别人的」
+  [[ -s $c && -s $k ]] && openssl x509 -checkend 172800 -noout -in "$c" >/dev/null 2>&1 && cert_has "$c" "$@" || return 1
+  echo "$c $k"
+}
+hub_write_reload() {
+  mkdir -p "$HUB"; chmod 755 "$HUB"
+  cat >"$HUB/reload.sh" <<'EOF'
+#!/bin/sh
+# acme.sh 续签后调用：运行用到这张证书的每个程序（onekey / relay）的重启命令
+for h in /etc/ipcert/"$1"/hooks/*; do [ -x "$h" ] && "$h"; done
+exit 0
+EOF
+  chmod 755 "$HUB/reload.sh"
+}
+hub_join() {   # hub_join 名字：登记续签后要重启本脚本的服务
+  hub_managed "$1" || return 0
+  mkdir -p "$HUB/$1/hooks"
+  printf '#!/bin/sh\n%s cert reload >/dev/null 2>&1\n' "$CMD" >"$HUB/$1/hooks/$ME"; chmod 755 "$HUB/$1/hooks/$ME"
+}
+hub_leave() {   # hub_leave 名字：本脚本不再用这张证书；没有程序用了才停止续签
+  [[ -n $1 ]] || return 0
+  rm -f "$HUB/$1/hooks/$ME"
+  if hub_managed "$1"; then
+    [[ -z $(ls -A "$HUB/$1/hooks" 2>/dev/null) ]] && { acme_forget "$1"; rm -rf "${HUB:?}/$1"; }
+    [[ -z $(find "$HUB" -mindepth 1 -maxdepth 1 -type d 2>/dev/null) ]] && rm -rf "${HUB:?}"   # 一张证书都没了就整个删掉
+  elif legacy_own "$1"; then acme_forget "$1"
+  fi
+  return 0
+}
+hub_adopt() {   # 1.3.5 及以前的旧格式证书改成共用格式（升级时调用，不重新申请）
+  local m=$1; legacy_own "$m" || return 0
+  hub_write_reload; mkdir -p "$HUB/$m"
+  local td; td=$(mktemp -d); cp -L "$CERT_DIR/cert.pem" "$CERT_DIR/key.pem" "$td/"
+  $ACME --install-cert -d "$m" --ecc --key-file "$HUB/$m/key.pem" --fullchain-file "$HUB/$m/cert.pem" \
+    --reloadcmd "$HUB/reload.sh $m" >>"$ACME_LOG" 2>&1
+  if [[ -s $HUB/$m/cert.pem && -s $HUB/$m/key.pem ]]; then cert_link "$HUB/$m/cert.pem" "$HUB/$m/key.pem"; hub_join "$m"
+  else install -m 644 "$td/cert.pem" "$CERT_DIR/cert.pem"; install -m 600 "$td/key.pem" "$CERT_DIR/key.pem"; fi
+  rm -rf "$td"
+}
+cert_link() {   # cert_link 证书 私钥：$CERT_DIR 里放指向它们的链接，内核配置不用改
+  mkdir -p "$CERT_DIR"; rm -f "$CERT_DIR/cert.pem" "$CERT_DIR/key.pem"
+  ln -s "$1" "$CERT_DIR/cert.pem"; ln -s "$2" "$CERT_DIR/key.pem"
+}
+cert_src() {   # 证书由谁续签
+  local m; m=$(cert_main)
+  if hub_managed "$m" || legacy_own "$m"; then echo "自动续签"
+  else echo "沿用本机 $(acme_paths "$m" 2>/dev/null | awk '{print $1}') 的证书，由申请它的程序续签"; fi
+}
+cert_obtain() {   # cert_obtain ip|domain "名字组1" ["名字组2"...]：先沿用本机现成的证书，没有再申请 -> GOT_NAMES
+  local kind=$1 t p m; shift
+  for t in "$@"; do
+    # shellcheck disable=SC2086
+    if p=$(hub_find $t); then
+      # shellcheck disable=SC2086
+      cert_link $p; GOT_NAMES=$t; hub_join "${t%% *}"
+      green "本机已有能用的证书（${p%% *}），直接沿用，不重复申请"; return 0
+    fi
+  done
+  acme_install || return 1
+  for t in "$@"; do
+    m=${t%% *}
+    if acme_conf "$m" >/dev/null && ! hub_managed "$m" && ! legacy_own "$m"; then
+      yellow "$m 已有别的程序（如 3x-ui）管理的证书，但不包含需要的地址或快过期了；不去改动它"; continue
+    fi
+    # shellcheck disable=SC2086
+    if acme_issue "$kind" $t; then cert_link "$HUB/$m/cert.pem" "$HUB/$m/key.pem"; GOT_NAMES=$t; hub_join "$m"; return 0; fi
+  done
+  return 1
 }
 
 acme_install() {
@@ -530,12 +636,13 @@ acme_forget() {   # acme_forget 名字：不再续签这张证书
   rm -rf "${ACME_HOME:?}/$1" "${ACME_HOME:?}/$1_ecc"
 }
 
-acme_issue() {   # acme_issue ip|domain 名字... -> 申请成功后装到 $CERT_DIR
+acme_issue() {   # acme_issue ip|domain 名字... -> 申请成功后装到 $HUB/<第一个名字>/
   # 先用 TCP 80（HTTP 验证），80 被占用或验证不通过再用 TCP 443（TLS-ALPN 验证）；
   # 哪种成功 acme.sh 就记住哪种，以后续签沿用
   local kind=$1; shift
-  local args=() n p ok=0 mode=()
+  local args=() n p ok=0 mode=() m=$1 existed=0
   for n in "$@"; do args+=(-d "$n"); done
+  acme_conf "$m" >/dev/null && existed=1   # 已有记录（比如 relay 在用）：申请失败时不能删掉它
   local extra=()
   [[ $kind == ip ]] && extra=(--certificate-profile shortlived --days 3)   # IP 证书约 6 天有效，3 天续签一次
   for p in ${ACME_PORTS:-80 443}; do
@@ -544,38 +651,34 @@ acme_issue() {   # acme_issue ip|domain 名字... -> 申请成功后装到 $CERT
     open_port "$p" tcp
     yellow "向 Let's Encrypt 申请证书：$*（用 TCP $p 端口验证，约半分钟）..."
     if $ACME --issue "${args[@]}" "${mode[@]}" --server letsencrypt --keylength ec-256 --force "${extra[@]}" >>"$ACME_LOG" 2>&1; then ok=1; break; fi
-    acme_forget "$1"; yellow "TCP $p 端口验证没通过"
+    [[ $existed == 0 ]] && acme_forget "$m"; yellow "TCP $p 端口验证没通过"
   done
   [[ $ok == 1 ]] || return 1
-  mkdir -p "$CERT_DIR"
-  # 先装到临时位置确认成功，再替换正在用的证书
+  hub_write_reload; mkdir -p "$HUB/$m"
+  # 先装到临时位置确认成功，再装到共用目录（以后续签也装到这里，并运行 hooks 重启用到它的服务）
   local td; td=$(mktemp -d)
-  $ACME --install-cert -d "$1" --ecc --key-file "$td/key.pem" --fullchain-file "$td/cert.pem" >>"$ACME_LOG" 2>&1
-  if [[ ! -s $td/cert.pem || ! -s $td/key.pem ]]; then rm -rf "$td"; acme_forget "$1"; return 1; fi
-  install -m 644 "$td/cert.pem" "$CERT_DIR/cert.pem"; install -m 600 "$td/key.pem" "$CERT_DIR/key.pem"; rm -rf "$td"
-  # 以后续签直接装到正式位置，并重启内核
-  $ACME --install-cert -d "$1" --ecc --key-file "$CERT_DIR/key.pem" --fullchain-file "$CERT_DIR/cert.pem" \
-    --reloadcmd "$CMD cert reload" >>"$ACME_LOG" 2>&1
-  return 0
+  $ACME --install-cert -d "$m" --ecc --key-file "$td/key.pem" --fullchain-file "$td/cert.pem" >>"$ACME_LOG" 2>&1
+  if [[ ! -s $td/cert.pem || ! -s $td/key.pem ]]; then rm -rf "$td"; [[ $existed == 0 ]] && acme_forget "$m"; return 1; fi
+  rm -rf "$td"
+  $ACME --install-cert -d "$m" --ecc --key-file "$HUB/$m/key.pem" --fullchain-file "$HUB/$m/cert.pem" \
+    --reloadcmd "$HUB/reload.sh $m" >>"$ACME_LOG" 2>&1
+  chmod 644 "$HUB/$m/cert.pem"; chmod 600 "$HUB/$m/key.pem"
+  [[ -s $HUB/$m/cert.pem && -s $HUB/$m/key.pem ]]
 }
 
-cert_ip() {   # IP 证书：按「IP 设置」申请；IPv4+IPv6 一起申请失败时，再分别单独试
-  acme_install || return 1
+cert_ip() {   # IP 证书：按「IP 设置」申请；IPv4+IPv6 一起申请失败时，再分别单独试；本机已有能用的就沿用
   [[ -z $IP4$IP6 ]] && get_ip
-  local tries=() t
+  local tries=()
   case $LINK_IP in
     4) tries=("${IP4:-$IP6}") ;;
     6) tries=("${IP6:-$IP4}") ;;
     *) if [[ -n $IP4 && -n $IP6 ]]; then tries=("$IP4 $IP6" "$IP4" "$IP6"); else tries=("$IP4$IP6"); fi ;;
   esac
-  for t in "${tries[@]}"; do
-    # shellcheck disable=SC2086
-    if acme_issue ip $t; then
-      CERT_NAMES=$t; CERT_DOMAIN=""
-      [[ $t != "${tries[0]}" ]] && yellow "「${tries[0]// / + }」没有全部验证通过，证书只包含 $t（其它 IP 的链接会跳过证书验证）"
-      return 0
-    fi
-  done
+  if cert_obtain ip "${tries[@]}"; then
+    CERT_NAMES=$GOT_NAMES; CERT_DOMAIN=""
+    [[ $GOT_NAMES != "${tries[0]}" ]] && yellow "证书只包含 ${GOT_NAMES// / + }（其它 IP 的链接会跳过证书验证）"
+    return 0
+  fi
   red "IP 证书申请失败：TCP 80 或 443 端口至少要有一个空着、能从外网访问（服务商安全组要放行）（日志：$ACME_LOG）"
   return 1
 }
@@ -598,13 +701,13 @@ cert_domain() {   # 域名证书：域名必须已解析到本机
     return 1
   fi
   [[ -n $aaaa && -z $IP6 ]] && yellow "提示：域名有 AAAA 记录但本机没有 IPv6，Let's Encrypt 可能优先走 IPv6 导致验证失败"
-  acme_install || return 1
-  acme_issue domain "$d" || { red "域名证书申请失败：TCP 80 或 443 端口至少要有一个空着、能从外网访问（日志：$ACME_LOG）"; return 1; }
+  cert_obtain domain "$d" || { red "域名证书申请失败：TCP 80 或 443 端口至少要有一个空着、能从外网访问（日志：$ACME_LOG）"; return 1; }
   CERT_DOMAIN=$d; CERT_NAMES=$d
 }
 
 cert_self() {
   mkdir -p "$CERT_DIR"
+  rm -f "$CERT_DIR/cert.pem" "$CERT_DIR/key.pem"   # 原来可能是指向共用证书的链接，先删掉，免得写坏别人的证书
   openssl ecparam -genkey -name prime256v1 -out "$CERT_DIR/key.pem" 2>/dev/null
   openssl req -new -x509 -days 3650 -key "$CERT_DIR/key.pem" -out "$CERT_DIR/cert.pem" -subj "/CN=$DEF_TLS_SNI" 2>/dev/null
   chmod 600 "$CERT_DIR/key.pem"
@@ -627,7 +730,7 @@ set_cert() {   # set_cert ip|domain|self [域名]：申请 / 生成证书并记�
   esac
   CERT_MODE=$mode; save_cert_env
   [[ $(cert_label) != "$old_label" ]] && CERT_CHANGED=1 || CERT_CHANGED=0
-  [[ ($old_mode == ip || $old_mode == domain) && -n $old_main && $old_main != "$(cert_main)" ]] && acme_forget "$old_main"
+  [[ ($old_mode == ip || $old_mode == domain) && -n $old_main && $old_main != "$(cert_main)" ]] && hub_leave "$old_main"
   ca_mode && cert_cron_set on || cert_cron_set off
   green "证书：$(cert_label)$( [[ $mode != self ]] && echo "，到期 $(cert_expiry)")"
 }
@@ -663,16 +766,20 @@ cert_apply() {   # 换证书后：重启内核，更新链接 / Clash / 订阅
   elif uses_cert; then
     green "证书已换新，节点链接不变"
   fi
-  if sub_on && [[ $(sub_url sub) != "${OLD_SUB_URL:-}" ]]; then
+  if sub_on && [[ -z ${QUIET_SUB:-} && $(sub_url sub) != "${OLD_SUB_URL:-}" ]]; then
     yellow "订阅地址变成：$(sub_url sub)（客户端需重新导入订阅）"
   fi
 }
 cert_renew() {
   case $CERT_MODE in
     ip|domain)
+      local m; m=$(cert_main)
+      if ! hub_managed "$m" && ! legacy_own "$m"; then
+        yellow "这张证书是$(cert_src | sed 's/^沿用//')；onekey 不去续签它"; cert_sync; return 0
+      fi
       [[ -x $ACME ]] || { red "找不到 acme.sh"; return 1; }
       yellow "续签中..."
-      if $ACME --renew -d "$(cert_main)" --ecc --force >>"$ACME_LOG" 2>&1; then green "已续签，到期 $(cert_expiry)"
+      if $ACME --renew -d "$m" --ecc --force >>"$ACME_LOG" 2>&1; then cert_sync; green "已续签，到期 $(cert_expiry)"
       else red "续签失败（日志：$ACME_LOG）"; return 1; fi ;;
     *) yellow "当前是自签证书，不需要续签" ;;
   esac
@@ -830,8 +937,9 @@ self_update() {   # 下载最新版脚本替换 onekey 命令，然后让新版�
   "$CMD" migrate
 }
 migrate() {   # 新版脚本第一次运行时调用：按新规则更新服务，不改节点参数
+  if ca_mode && [[ -x $ACME ]] && legacy_own "$(cert_main)"; then hub_adopt "$(cert_main)"; fi   # 旧格式证书改成共用格式
   sub_refresh
-  ca_cert && cert_cron_set on
+  ca_cert && { cert_cron_set on; cert_fp >"$BASE/cert.fp" 2>/dev/null; }
   if [[ -n $(hop_range) ]]; then
     hop_apply >/dev/null 2>&1 && hop_service on
     # 1.2.0 检查端口冲突有 bug，可能把别的协议的 UDP 端口划进了跳跃范围
@@ -1348,10 +1456,24 @@ sub_enable() {
     mkdir -p "$WWW"
     open_port "$port" tcp
   fi
+  sub_cert || yellow "没拿到 IP 证书，订阅先用 HTTP（TCP 80 或 443 能从外网访问后，再运行 onekey sub 会自动改成 HTTPS）"
   gen_clients
   sub_service || { red "订阅服务启动失败"; return 1; }
-  green "订阅已开启（地址里带随机密钥）"
+  green "订阅已开启（地址里带随机密钥$(sub_https && echo "，HTTPS 加密")）"
   import_info
+}
+sub_cert() {   # 订阅要 HTTPS：没有正式证书就自动申请 IP 证书（本机已有 relay / 3x-ui 等的证书就沿用）
+  ca_cert && return 0
+  local m=ip a
+  [[ $CERT_MODE == domain && -n $CERT_DOMAIN ]] && m=domain
+  if [[ $CERT_MODE == self ]] && uses_cert; then
+    if [[ $NONINT == 1 ]]; then yellow "Hysteria2 / TUIC / AnyTLS 用的是自签证书，不自动换"; return 1; fi
+    read -r -p "订阅要用 HTTPS 需要 IP 证书。Hysteria2 / TUIC / AnyTLS 的自签证书也一起换成 IP 证书吗？（这几个节点的链接会变）[Y/n]: " a || return 1
+    [[ $a == [nN] ]] && return 1
+  fi
+  yellow "订阅改用 HTTPS，准备证书..."
+  set_cert "$m" "$CERT_DOMAIN" || return 1
+  QUIET_SUB=1 cert_apply
 }
 sub_reset() {
   sub_on || { yellow "订阅未开启"; return; }
@@ -1397,7 +1519,7 @@ uninstall_all() {
   fi
   svc_remove onekey-xray; svc_remove onekey-sb; svc_remove onekey-snell; svc_remove onekey-argo; svc_remove onekey-sub
   [[ -f /etc/sysctl.d/99-onekey-tcp.conf ]] && tcp_restore
-  [[ $CERT_MODE == ip || $CERT_MODE == domain ]] && acme_forget "$(cert_main)"   # acme.sh 本身保留（别的程序可能也在用）
+  [[ $CERT_MODE == ip || $CERT_MODE == domain ]] && hub_leave "$(cert_main)"   # relay 等还在用的话证书继续续签；acme.sh 本身保留
   cert_cron_set off
   hop_service off; command -v nft >/dev/null 2>&1 && nft delete table inet onekey_hop >/dev/null 2>&1
   rm -rf "$BASE" "$BIN_XRAY" "$BIN_SB" "$BIN_SNELL" "$BIN_CF" "$CMD" /etc/sysctl.d/99-onekey-bbr.conf
