@@ -11,7 +11,7 @@
 set -o pipefail
 export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:$PATH"   # cron 里 PATH 很短，找不到 nft / ufw / rc-service 等
 
-ONEKEY_VER="1.4.1"
+ONEKEY_VER="1.5.0"
 # 一键安装时脚本会从这里下载自己，安装成 onekey 命令
 SCRIPT_URL="${ONEKEY_URL:-https://raw.githubusercontent.com/Aurivian11/onekey/main/install.sh}"
 
@@ -143,7 +143,7 @@ set_out_ip() {   # set_out_ip auto|prefer4|prefer6|only4|only6
   local ok=1
   [[ -f $XRAY_CONF ]] && { apply_xray || ok=0; }
   [[ -f $SB_CONF ]] && { apply_singbox || ok=0; }
-  has snell && { write_snell_conf; svc restart onekey-snell; }
+  local k; for k in $(keys_of snell); do write_snell_conf "$k"; svc restart "onekey-$k"; done
   [[ $ok == 1 ]] && green "出站已设为：$(out_label)（节点链接不变，无需重新导入）" || red "部分内核应用失败，见上方信息"
 }
 
@@ -175,10 +175,16 @@ ip_menu() {
 port_used() { ss -Hlntu 2>/dev/null | awk '{print $5}' | grep -Eq "[:.]$1\$"; }
 tcp_busy() { ss -Hltn "sport = :$1" 2>/dev/null | grep -q .; }
 port_owner() { ss -Hltnp "sport = :$1" 2>/dev/null | grep -o 'users:(("[^"]*' | head -1 | cut -d'"' -f2; }
-hop_range() { has hy2 && ( HOP=""; . "$STATE/hy2.env"; echo "$HOP" ); }   # Hysteria2 端口跳跃范围，如 20000-29999
-in_hop() {   # in_hop 端口：是否落在端口跳跃范围里（这些 UDP 端口会被转给 Hysteria2）
-  local r; r=$(hop_range); [[ -n $r ]] || return 1
-  (( $1 >= ${r%-*} && $1 <= ${r#*-} ))
+hop_of() { has "$1" && ( HOP=""; . "$STATE/$1.env"; echo "$HOP" ); }   # hop_of hy2节点 -> 端口跳跃范围，如 20000-29999
+hop_any() { local k; for k in $(keys_of hy2); do [[ -n $(hop_of "$k") ]] && return 0; done; return 1; }
+in_hop() {   # in_hop 端口 [不算哪个 hy2 节点]：是否落在端口跳跃范围里（这些 UDP 端口会被转给 Hysteria2）
+  local k r
+  for k in $(keys_of hy2); do
+    [[ $k == "${2:-}" ]] && continue
+    r=$(hop_of "$k"); [[ -n $r ]] || continue
+    (( $1 >= ${r%-*} && $1 <= ${r#*-} )) && return 0
+  done
+  return 1
 }
 rand_port() {
   local p
@@ -188,13 +194,13 @@ rand_port() {
   done
   echo 34567
 }
-ask_port() {   # ask_port 名称 协议 -> PORT（环境变量 PORT_SET 可指定端口）
+ask_port() {   # ask_port 名称 节点 -> PORT（环境变量 PORT_SET 可指定端口）
   local def; def=${PORT_SET:-$(rand_port)}
   while :; do
     PORT=$(ask "$1 端口" "$def")
     [[ $PORT =~ ^[0-9]+$ ]] && (( PORT > 0 && PORT < 65536 )) || { red "端口无效"; [[ $NONINT == 1 ]] && die "端口无效"; continue; }
     port_used "$PORT" && ! grep -qs "PORT='$PORT'" "$STATE/$2.env" && { red "端口 $PORT 已被占用"; [[ $NONINT == 1 ]] && die "端口被占用"; continue; }
-    [[ $2 != hy2 ]] && in_hop "$PORT" && { red "端口 $PORT 在 Hysteria2 端口跳跃范围 $(hop_range) 里"; [[ $NONINT == 1 ]] && die "端口在端口跳跃范围里"; continue; }
+    in_hop "$PORT" "$2" && { red "端口 $PORT 在 Hysteria2 的端口跳跃范围里"; [[ $NONINT == 1 ]] && die "端口在端口跳跃范围里"; continue; }
     break
   done
 }
@@ -274,6 +280,7 @@ svc_remove() {
   svc stop "$1"
   if [[ $INIT == systemd ]]; then
     systemctl disable "$1" >/dev/null 2>&1; rm -f /etc/systemd/system/$1.service; systemctl daemon-reload
+    systemctl reset-failed "$1" >/dev/null 2>&1   # 停止时退出码不是 0 也不留「failed」记录
   else
     rc-update del "$1" default >/dev/null 2>&1; rm -f /etc/init.d/$1
   fi
@@ -409,7 +416,6 @@ install_snell() {
   curl -fsSL -o "$tmp/s.zip" "https://dl.nssurge.com/snell/snell-server-$SNELL_VER-linux-$SNELL_ARCH.zip" || die "下载 snell-server 失败"
   unzip -o -q "$tmp/s.zip" -d "$tmp" && install -m 755 "$tmp/snell-server" "$BIN_SNELL"
   rm -rf "$tmp"
-  svc_write onekey-snell "$BIN_SNELL -c $BASE/snell.conf"
 }
 
 install_cloudflared() {
@@ -456,7 +462,7 @@ cert_expiry() {
   local e; e=$(openssl x509 -enddate -noout -in "$CERT_DIR/cert.pem" | cut -d= -f2)
   date -d "$e" '+%Y-%m-%d %H:%M' 2>/dev/null || echo "$e"
 }
-uses_cert() { has hy2 || has tuic || has anytls; }
+uses_cert() { has_type hy2 || has_type tuic || has_type anytls; }
 ca_mode() { [[ $CERT_MODE == ip || $CERT_MODE == domain ]]; }   # 正式证书（Let's Encrypt 签发）
 ca_cert() { ca_mode && [[ -s $CERT_DIR/cert.pem ]]; }          # 正式证书且文件在
 cert_needed() { uses_cert || sub_on; }                           # 还有东西用证书（订阅用它开 HTTPS）
@@ -480,8 +486,8 @@ tls_opts() {   # tls_opts 主机 -> "SNI 跳过验证(1/0)"
 }
 
 cert_reload() {   # 证书换了以后重启用到证书的内核（续签后自动调用 onekey cert reload）
-  has hy2 && [[ -f $XRAY_CONF ]] && svc restart onekey-xray
-  { has tuic || has anytls; } && [[ -f $SB_CONF ]] && svc restart onekey-sb
+  has_type hy2 && [[ -f $XRAY_CONF ]] && svc restart onekey-xray
+  { has_type tuic || has_type anytls; } && [[ -f $SB_CONF ]] && svc restart onekey-sb
   sub_on && ca_cert && svc restart onekey-sub   # HTTPS 订阅也要换上新证书
   cert_fp >"$BASE/cert.fp" 2>/dev/null
   return 0
@@ -521,9 +527,11 @@ cert_cron() {
 
 cert_release() {   # 没有东西用证书时停止续签（同一台机器上 relay 还在用的话证书会继续续签）
   ca_mode && ! cert_needed || return 0
+  local had=0; [[ -e $CERT_DIR/cert.pem || -L $CERT_DIR/cert.pem ]] && had=1
   hub_leave "$(cert_main)"; cert_cron_set off
   rm -f "$CERT_DIR/cert.pem" "$CERT_DIR/key.pem" "$BASE/cert.fp"
-  yellow "已没有协议用到证书，onekey 不再使用它；以后再装 Hysteria2 / TUIC / AnyTLS 或开订阅时会自动重新申请"
+  [[ $had == 1 ]] && yellow "已没有协议用到证书，onekey 不再使用它；以后再装 Hysteria2 / TUIC / AnyTLS 或开订阅时会自动重新申请"
+  return 0
 }
 
 # ---------------- 共用证书（同一台机器上的 onekey、relay、3x-ui 等共用，不重复申请） ----------------
@@ -839,16 +847,70 @@ save_state() {   # save_state 协议 KEY=VAL ...
 }
 has() { [[ -f $STATE/$1.env ]]; }
 
-xray_inbound() {   # Xray inbound JSON
-  local p=$1; ( . "$STATE/$p.env"
+# 同一协议可以有多个节点：第 1 个叫 reality（state/reality.env，和旧版一样），之后是 reality-2、reality-3 ...
+PROTOS=(reality hy2 tuic anytls argo ss snell)
+ptype() { echo "${1%%-*}"; }   # reality-2 -> reality
+keys_of() {   # keys_of 协议 -> 这个协议的全部节点，按编号排
+  local p=$1 f n
+  [[ -f $STATE/$p.env ]] && echo "$p"
+  for f in "$STATE/$p"-*.env; do
+    [[ -f $f ]] || continue
+    n=${f##*/}; n=${n%.env}; n=${n#"$p"-}
+    [[ $n =~ ^[0-9]+$ ]] && echo "$n"
+  done | sort -n | sed "s/^/$p-/"
+}
+has_type() { [[ -n $(keys_of "$1") ]]; }
+all_keys() { local p; for p in "${PROTOS[@]}"; do keys_of "$p"; done; }
+next_key() { has "$1" || { echo "$1"; return; }; local n=2; while has "$1-$n"; do n=$((n + 1)); done; echo "$1-$n"; }
+kname() { echo "$(pretty "$(ptype "$1")")$([[ $1 == *-* ]] && echo " #${1#*-}")"; }   # VLESS-REALITY / VLESS-REALITY #2
+kport() { ( PORT=""; . "$STATE/$1.env"; echo "$PORT" ); }
+pick_key() {   # pick_key [-1] 节点...：让用户选一个 -> PICKED（-1：只有一个时直接选它）
+  local auto=0 arr k i=1 c
+  [[ $1 == -1 ]] && { auto=1; shift; }
+  arr=("$@")
+  [[ ${#arr[@]} -eq 0 ]] && { yellow "还没有安装任何协议"; return 1; }
+  [[ $auto == 1 && ${#arr[@]} -eq 1 ]] && { PICKED=${arr[0]}; return 0; }
+  for k in "${arr[@]}"; do echo "  $i) $(kname "$k")  端口 $(kport "$k")"; i=$((i + 1)); done
+  read -r -p "请选择: " c || return 1
+  [[ $c =~ ^[0-9]+$ ]] && (( c >= 1 && c <= ${#arr[@]} )) || return 1
+  PICKED=${arr[$((c - 1))]}
+}
+add_key() {   # add_key 协议 名称 -> KEY：这次写哪个节点（没有就新建；已有就问再加一个还是覆盖）
+  local p=$1 ks k c
+  mapfile -t ks < <(keys_of "$p")
+  KEY=$p
+  [[ ${#ks[@]} -eq 0 ]] && return 0
+  if [[ $NONINT == 1 ]]; then   # 非交互：默认覆盖第一个（和旧版一样）；NEW=1 再加一个
+    if [[ ${NEW:-} == 1 && $p != argo ]]; then KEY=$(next_key "$p"); else KEY=${ks[0]}; fi
+    return 0
+  fi
+  if [[ $p == argo ]]; then   # Argo 只能有一个（一个 cloudflared 隧道对一个节点）
+    read -r -p "$2 已存在（只能有一个），覆盖重装？（旧链接作废）[Y/n]: " c || return 1
+    [[ $c != [nN] ]]; return
+  fi
+  echo
+  echo "已有 ${#ks[@]} 个 $2 节点：$(for k in "${ks[@]}"; do printf '%s（端口 %s）  ' "$(kname "$k")" "$(kport "$k")"; done)"
+  echo "  1) 再加一个（新端口、新密码，原来的节点不变）"
+  echo "  2) 覆盖重装已有的（旧链接和密码作废）"
+  echo "  0) 返回"
+  read -r -p "请选择 [默认 1]: " c || return 1
+  case ${c:-1} in
+    1) KEY=$(next_key "$p") ;;
+    2) [[ ${#ks[@]} -gt 1 ]] && echo "覆盖哪一个？"; pick_key -1 "${ks[@]}" || return 1; KEY=$PICKED ;;
+    *) return 1 ;;
+  esac
+}
+
+xray_inbound() {   # xray_inbound 节点 -> Xray inbound JSON（tag 带上编号，同协议多个节点不冲突）
+  local k=$1 p s; p=$(ptype "$1"); s=${k#"$p"}; ( . "$STATE/$k.env"
   case $p in
-    reality) jq -nc --arg la "$LISTEN_ALL" --argjson port "$PORT" --arg u "$UUID" --arg sni "$SNI" --arg pk "$PRIV" --arg sid "$SID" \
-      '{tag:"vless-reality",listen:$la,port:$port,protocol:"vless",
+    reality) jq -nc --arg la "$LISTEN_ALL" --argjson port "$PORT" --arg u "$UUID" --arg sni "$SNI" --arg pk "$PRIV" --arg sid "$SID" --arg s "$s" \
+      '{tag:("vless-reality"+$s),listen:$la,port:$port,protocol:"vless",
         settings:{clients:[{id:$u,flow:"xtls-rprx-vision"}],decryption:"none"},
         streamSettings:{network:"tcp",security:"reality",
           realitySettings:{show:false,target:($sni+":443"),xver:0,serverNames:[$sni],privateKey:$pk,shortIds:[$sid]}}}' ;;
-    hy2) jq -nc --arg la "$LISTEN_ALL" --argjson port "$PORT" --arg pw "$PASS" --arg c "$CERT_DIR/cert.pem" --arg k "$CERT_DIR/key.pem" \
-      '{tag:"hysteria2",listen:$la,port:$port,protocol:"hysteria",
+    hy2) jq -nc --arg la "$LISTEN_ALL" --argjson port "$PORT" --arg pw "$PASS" --arg c "$CERT_DIR/cert.pem" --arg k "$CERT_DIR/key.pem" --arg s "$s" \
+      '{tag:("hysteria2"+$s),listen:$la,port:$port,protocol:"hysteria",
         settings:{version:2,clients:[{auth:$pw}]},
         streamSettings:{network:"hysteria",hysteriaSettings:{version:2},security:"tls",
           tlsSettings:{alpn:["h3"],certificates:[{certificateFile:$c,keyFile:$k}]}}}' ;;
@@ -856,20 +918,20 @@ xray_inbound() {   # Xray inbound JSON
       '{tag:"vless-argo",listen:"127.0.0.1",port:$port,protocol:"vless",
         settings:{clients:[{id:$u}],decryption:"none"},
         streamSettings:{network:"ws",wsSettings:{path:$path}}}' ;;
-    ss) jq -nc --arg la "$LISTEN_ALL" --argjson port "$PORT" --arg m "$METHOD" --arg pw "$PASS" \
-      '{tag:"shadowsocks",listen:$la,port:$port,protocol:"shadowsocks",
+    ss) jq -nc --arg la "$LISTEN_ALL" --argjson port "$PORT" --arg m "$METHOD" --arg pw "$PASS" --arg s "$s" \
+      '{tag:("shadowsocks"+$s),listen:$la,port:$port,protocol:"shadowsocks",
         settings:{method:$m,password:$pw,network:"tcp,udp"}}' ;;
   esac )
 }
 
-sb_inbound() {   # sing-box inbound JSON
-  local p=$1; ( . "$STATE/$p.env"
+sb_inbound() {   # sb_inbound 节点 -> sing-box inbound JSON
+  local k=$1 p s; p=$(ptype "$1"); s=${k#"$p"}; ( . "$STATE/$k.env"
   local tls; tls=$(jq -nc --arg c "$CERT_DIR/cert.pem" --arg k "$CERT_DIR/key.pem" '{enabled:true,alpn:["h3"],certificate_path:$c,key_path:$k}')
   case $p in
-    tuic) jq -nc --arg la "$LISTEN_ALL" --argjson port "$PORT" --arg u "$UUID" --arg pw "$PASS" --argjson tls "$tls" \
-      '{type:"tuic",tag:"tuic",listen:$la,listen_port:$port,users:[{uuid:$u,password:$pw}],congestion_control:"bbr",tls:$tls}' ;;
-    anytls) jq -nc --arg la "$LISTEN_ALL" --argjson port "$PORT" --arg pw "$PASS" --argjson tls "$tls" \
-      '{type:"anytls",tag:"anytls",listen:$la,listen_port:$port,users:[{name:"onekey",password:$pw}],tls:($tls|del(.alpn))}' ;;
+    tuic) jq -nc --arg la "$LISTEN_ALL" --argjson port "$PORT" --arg u "$UUID" --arg pw "$PASS" --argjson tls "$tls" --arg s "$s" \
+      '{type:"tuic",tag:("tuic"+$s),listen:$la,listen_port:$port,users:[{uuid:$u,password:$pw}],congestion_control:"bbr",tls:$tls}' ;;
+    anytls) jq -nc --arg la "$LISTEN_ALL" --argjson port "$PORT" --arg pw "$PASS" --argjson tls "$tls" --arg s "$s" \
+      '{type:"anytls",tag:("anytls"+$s),listen:$la,listen_port:$port,users:[{name:"onekey",password:$pw}],tls:($tls|del(.alpn))}' ;;
   esac )
 }
 
@@ -881,8 +943,8 @@ drop_core() {   # 没有协议用到时，停掉并删除该内核
 }
 
 apply_xray() {
-  local p list=() tmp
-  for p in "${XRAY_PROTOS[@]}"; do has $p && list+=("$(xray_inbound $p)"); done
+  local p k list=() tmp
+  for p in "${XRAY_PROTOS[@]}"; do for k in $(keys_of "$p"); do list+=("$(xray_inbound "$k")"); done; done
   if [[ ${#list[@]} -eq 0 ]]; then drop_core xray; return; fi
   install_xray
   local td; td=$(mktemp -d); tmp=$td/xray.json   # Xray 按扩展名识别配置格式
@@ -897,8 +959,8 @@ apply_xray() {
 }
 
 apply_singbox() {
-  local p list=() tmp
-  for p in "${SB_PROTOS[@]}"; do has $p && list+=("$(sb_inbound $p)"); done
+  local p k list=() tmp
+  for p in "${SB_PROTOS[@]}"; do for k in $(keys_of "$p"); do list+=("$(sb_inbound "$k")"); done; done
   if [[ ${#list[@]} -eq 0 ]]; then drop_core singbox; return; fi
   install_singbox
   tmp=$(mktemp)
@@ -912,8 +974,8 @@ apply_singbox() {
   [[ $(svc status onekey-sb) == active ]] || { red "sing-box 启动失败，查看日志：journalctl -u onekey-sb -n 30"; return 1; }
 }
 
-apply_core_of() {   # 只重载某协议所属的内核
-  case $(core_of "$1") in xray) apply_xray ;; singbox) apply_singbox ;; esac
+apply_core_of() {   # 只重载某协议（或节点）所属的内核
+  case $(core_of "$(ptype "$1")") in xray) apply_xray ;; singbox) apply_singbox ;; esac
 }
 
 rebuild() {   # 按「Xray 优先」重新分配内核（旧版全用 sing-box 的安装可用它迁移）
@@ -958,11 +1020,14 @@ migrate() {   # 新版脚本第一次运行时调用：按新规则更新服务�
   if ca_mode && [[ -x $ACME ]] && legacy_own "$(cert_main)"; then hub_adopt "$(cert_main)"; fi   # 旧格式证书改成共用格式
   sub_refresh
   ca_cert && { cert_cron_set on; cert_fp >"$BASE/cert.fp" 2>/dev/null; }
-  if [[ -n $(hop_range) ]]; then
+  if hop_any; then
     hop_apply >/dev/null 2>&1 && hop_service on
     # 1.2.0 检查端口冲突有 bug，可能把别的协议的 UDP 端口划进了跳跃范围
-    hop_ok_range "$(hop_range)" "$( . "$STATE/hy2.env"; echo "$PORT")" >/dev/null 2>&1 \
-      || { red "注意：端口跳跃范围 $(hop_range) 里有别的协议的 UDP 端口，那个协议会连不上"; yellow "运行 onekey hop on 自动换一个不冲突的范围"; }
+    local k r; for k in $(keys_of hy2); do
+      r=$(hop_of "$k"); [[ -n $r ]] || continue
+      hop_ok_range "$r" "$(kport "$k")" "$k" >/dev/null 2>&1 \
+        || { red "注意：$(kname "$k") 的端口跳跃范围 $r 里有别的协议的 UDP 端口，那个协议会连不上"; yellow "运行 onekey hop on $k 自动换一个不冲突的范围"; }
+    done
   fi
   ls "$STATE"/*.env >/dev/null 2>&1 && gen_clients >/dev/null 2>&1
   return 0
@@ -984,19 +1049,32 @@ update_menu() {
 # ---------------- Hysteria2 端口跳跃 ----------------
 # 用 nftables 把一段 UDP 端口全部转到 Hysteria2 的端口，客户端在这些端口之间轮换，
 # 不容易被针对单个端口限速 / 封锁。规则开机由 onekey-hop 服务重新加载
-HOP_DEFAULTS="20000-29999 30000-39999 40000-49999"
-hop_ok_range() {   # hop_ok_range 范围 Hysteria2端口：检查格式，以及范围里没有别的程序在用 UDP 端口
-  local r=$1 hp=$2 a b p
+HOP_DEFAULTS="20000-29999 30000-39999 40000-49999 50000-59999 10000-19999"
+hop_ok_range() {   # hop_ok_range 范围 Hysteria2端口 [hy2节点]：检查格式、和别的 Hysteria2 节点的范围不重叠、范围里没有别的程序在用 UDP 端口
+  local r=$1 hp=$2 a b p k o
   [[ $r =~ ^([0-9]+)-([0-9]+)$ ]] || { red "范围格式不对，例：20000-29999"; return 1; }
   a=${BASH_REMATCH[1]}; b=${BASH_REMATCH[2]}
   (( a >= 1024 && b <= 65535 && a < b )) || { red "范围要在 1024-65535 之间，并且前小后大"; return 1; }
+  for k in $(keys_of hy2); do
+    [[ $k == "${3:-}" ]] && continue
+    o=$(hop_of "$k"); [[ -n $o ]] || continue
+    (( a <= ${o#*-} && b >= ${o%-*} )) && { red "和 $(kname "$k") 的端口跳跃范围 $o 重叠，换一个范围"; return 1; }
+  done
   for p in $(ss -Hlnu 2>/dev/null | awk '{print $4}' | grep -oE '[0-9]+$' | sort -u); do   # 只列 UDP 时第 4 列是本地地址
     if (( p >= a && p <= b )) && [[ $p != "$hp" ]]; then red "UDP 端口 $p 已有程序在用，并且在 $r 里，换一个范围"; return 1; fi
   done
 }
-hop_default() {   # hop_default Hysteria2端口 -> 第一个没冲突的默认范围
-  local r; for r in $HOP_DEFAULTS; do hop_ok_range "$r" "$1" >/dev/null 2>&1 && { echo "$r"; return; }; done
+hop_default() {   # hop_default Hysteria2端口 [hy2节点] -> 第一个没冲突的默认范围
+  local r; for r in $HOP_DEFAULTS; do hop_ok_range "$r" "$1" "${2:-}" >/dev/null 2>&1 && { echo "$r"; return; }; done
   echo "${HOP_DEFAULTS%% *}"
+}
+hy2_key() {   # hy2_key [编号或节点名] -> Hysteria2 节点（空 = 第一个）
+  case $1 in
+    "")      keys_of hy2 | awk 'NR==1' ;;
+    1)       echo hy2 ;;
+    [0-9]*)  echo "hy2-$1" ;;
+    *)       echo "$1" ;;
+  esac
 }
 hop_need_nft() {
   if ! command -v nft >/dev/null 2>&1; then
@@ -1010,22 +1088,26 @@ hop_need_nft() {
   fi
   command -v nft >/dev/null 2>&1 && nft list tables >/dev/null 2>&1 || { red "nftables 不可用（部分 OpenVZ / LXC 小鸡不支持），不能开端口跳跃"; return 1; }
 }
-hop_apply() {   # 按 hy2.env 里的 HOP 重新写规则；没有 HOP 就删掉规则
+hop_apply() {   # 按每个 Hysteria2 节点的 HOP 重新写规则；都没有 HOP 就删掉规则
   command -v nft >/dev/null 2>&1 && nft delete table inet onekey_hop >/dev/null 2>&1
-  local r p; r=$(hop_range); [[ -n $r ]] || return 0
-  p=$( . "$STATE/hy2.env"; echo "$PORT")
+  local k r p pre="" out=""
+  for k in $(keys_of hy2); do
+    r=$(hop_of "$k"); [[ -n $r ]] || continue
+    p=$(kport "$k")
+    # pre：外面进来的；out：本机自己连自己的公网 IP（test_links.sh 在服务器上测试时用）
+    pre+="    udp dport $r counter redirect to :$p"$'\n'
+    out+="    fib daddr type local udp dport $r counter redirect to :$p"$'\n'
+  done
+  [[ -n $pre ]] || return 0
   hop_need_nft || return 1
-  # pre：外面进来的；out：本机自己连自己的公网 IP（test_links.sh 在服务器上测试时用）
   nft -f - <<EOF || { red "写入端口跳跃规则失败"; return 1; }
 table inet onekey_hop {
   chain pre {
     type nat hook prerouting priority -100; policy accept;
-    udp dport $r counter redirect to :$p
-  }
+$pre  }
   chain out {
     type nat hook output priority -100; policy accept;
-    fib daddr type local udp dport $r counter redirect to :$p
-  }
+$out  }
 }
 EOF
 }
@@ -1045,7 +1127,7 @@ After=network.target nftables.service
 Type=oneshot
 RemainAfterExit=yes
 ExecStart=$CMD hop apply
-ExecStop=$(command -v nft) delete table inet onekey_hop
+ExecStop=-$(command -v nft) delete table inet onekey_hop
 
 [Install]
 WantedBy=multi-user.target
@@ -1062,30 +1144,35 @@ EOF
     chmod +x /etc/init.d/$name; rc-update add $name default >/dev/null 2>&1; rc-service $name start >/dev/null 2>&1
   fi
 }
-hop_set() {   # hop_set 范围|on|off
-  has hy2 || { yellow "还没有安装 Hysteria2"; return 1; }
-  local r=$1 p; p=$( . "$STATE/hy2.env"; echo "$PORT")
+hop_set() {   # hop_set hy2节点 范围|on|off
+  local k=$1 r=$2 p
+  [[ -n $k ]] && has "$k" && [[ $(ptype "$k") == hy2 ]] || { yellow "没有这个 Hysteria2 节点${k:+：$k}"; return 1; }
+  p=$(kport "$k")
   if [[ $r == off ]]; then r=""
   else
-    [[ -z $r || $r == on ]] && r=$(hop_default "$p")
-    r=${r/:/-}; hop_ok_range "$r" "$p" || return 1
+    [[ -z $r || $r == on ]] && r=$(hop_default "$p" "$k")
+    r=${r/:/-}; hop_ok_range "$r" "$p" "$k" || return 1
   fi
-  sed -i '/^HOP=/d' "$STATE/hy2.env"; [[ -n $r ]] && echo "HOP='$r'" >>"$STATE/hy2.env"
-  if ! hop_apply; then sed -i '/^HOP=/d' "$STATE/hy2.env"; hop_apply; hop_service off; return 1; fi
+  sed -i '/^HOP=/d' "$STATE/$k.env"; [[ -n $r ]] && echo "HOP='$r'" >>"$STATE/$k.env"
+  if ! hop_apply; then sed -i '/^HOP=/d' "$STATE/$k.env"; hop_apply; hop_any || hop_service off; return 1; fi
   if [[ -n $r ]]; then
     open_port "$r" udp; hop_service on
-    green "端口跳跃已开启：UDP $r → Hysteria2 端口 $p"
+    green "端口跳跃已开启：UDP $r → $(kname "$k") 端口 $p"
     yellow "服务商安全组也要放行 UDP $r；客户端链接 / 订阅已更新，需重新导入"
   else
-    hop_service off; green "端口跳跃已关闭"
+    if hop_any; then hop_service on; else hop_service off; fi
+    green "$(kname "$k") 的端口跳跃已关闭"
   fi
   gen_clients >/dev/null 2>&1
 }
 hop_menu() {
-  has hy2 || { yellow "还没有安装 Hysteria2"; return; }
-  local r; r=$(hop_range)
+  has_type hy2 || { yellow "还没有安装 Hysteria2"; return; }
+  local k r
+  [[ $(keys_of hy2 | wc -l) -gt 1 ]] && echo "选择 Hysteria2 节点："
+  pick_key -1 $(keys_of hy2) || return; k=$PICKED
+  r=$(hop_of "$k")
   echo
-  echo "Hysteria2 端口跳跃：$([[ -n $r ]] && echo "已开启 UDP $r → 端口 $( . "$STATE/hy2.env"; echo "$PORT")" || echo "未开启")"
+  echo "$(kname "$k") 端口跳跃：$([[ -n $r ]] && echo "已开启 UDP $r → 端口 $(kport "$k")" || echo "未开启")"
   echo "（客户端在一段端口之间轮换，不容易被针对单个端口限速 / 封锁；需要客户端支持，如 Clash Meta / mihomo、sing-box、v2rayN；不支持的客户端照常用单端口）"
   echo
   echo "  1) 开启 / 修改范围"
@@ -1093,55 +1180,49 @@ hop_menu() {
   echo "  0) 返回"
   local c; read -r -p "请选择 [0-2]: " c || return
   case $c in
-    1) hop_set "$(ask "端口范围" "${r:-$(hop_default "$( . "$STATE/hy2.env"; echo "$PORT")")}")" ;;
-    2) hop_set off ;;
+    1) hop_set "$k" "$(ask "端口范围" "${r:-$(hop_default "$(kport "$k")" "$k")}")" ;;
+    2) hop_set "$k" off ;;
   esac
 }
 
 # ---------------- 各协议安装 ----------------
-confirm_overwrite() {
-  has "$1" || return 0
-  [[ $NONINT == 1 ]] && return 0
-  local a; read -r -p "$2 已存在，覆盖重装？（旧链接和密码会作废）[Y/n]: " a || return 1
-  [[ $a != [nN] ]]
-}
-
+# 每个 add_* 先用 add_key 决定写哪个节点（KEY）：没有就新建，已有就问再加一个还是覆盖重装
 add_reality() {
-  confirm_overwrite reality VLESS-REALITY || return
-  need_core reality; ask_port "VLESS-REALITY" reality
+  add_key reality VLESS-REALITY || return
+  need_core reality; ask_port "VLESS-REALITY" "$KEY"
   local sni kp; sni=$(ask "伪装域名 (SNI)" "${SNI:-$DEF_REALITY_SNI}")
   kp=$(gen_x25519)
-  save_state reality PORT="$PORT" UUID="$(gen_uuid)" SNI="$sni" PRIV="${kp%% *}" PUB="${kp##* }" SID="$(rand_hex 8)"
-  open_port "$PORT" tcp; apply_xray && show_links reality
+  save_state "$KEY" PORT="$PORT" UUID="$(gen_uuid)" SNI="$sni" PRIV="${kp%% *}" PUB="${kp##* }" SID="$(rand_hex 8)"
+  open_port "$PORT" tcp; apply_xray && show_links "$KEY"
 }
 add_hy2() {
-  confirm_overwrite hy2 Hysteria2 || return
-  need_core hy2; gen_cert; ask_port "Hysteria2 (UDP)" hy2
+  add_key hy2 Hysteria2 || return
+  need_core hy2; gen_cert; ask_port "Hysteria2 (UDP)" "$KEY"
   local hop=${HOP_RANGE:-}   # 非交互：HOP_RANGE=on 或 20000-29999 开启端口跳跃
   if [[ -z $hop && $NONINT != 1 ]]; then
     local a; read -r -p "开启端口跳跃？（一段 UDP 端口都转给 Hysteria2，不容易被针对单个端口限速）[Y/n]: " a || a=n
-    [[ $a != [nN] ]] && hop=$(ask "端口范围" "$(hop_default "$PORT")")
+    [[ $a != [nN] ]] && hop=$(ask "端口范围" "$(hop_default "$PORT" "$KEY")")
   fi
-  save_state hy2 PORT="$PORT" PASS="$(rand_pw 24)"
+  save_state "$KEY" PORT="$PORT" PASS="$(rand_pw 24)"
   open_port "$PORT" udp
-  if [[ -n $hop && $hop != off ]]; then hop_set "$hop" || yellow "端口跳跃没开成，Hysteria2 照常用单端口"; else hop_set off >/dev/null 2>&1; fi
-  apply_xray && show_links hy2
+  if [[ -n $hop && $hop != off ]]; then hop_set "$KEY" "$hop" || yellow "端口跳跃没开成，Hysteria2 照常用单端口"; else hop_set "$KEY" off >/dev/null 2>&1; fi
+  apply_xray && show_links "$KEY"
 }
 add_tuic() {
-  confirm_overwrite tuic TUIC || return
-  need_core tuic; gen_cert; ask_port "TUIC (UDP)" tuic
-  save_state tuic PORT="$PORT" UUID="$(gen_uuid)" PASS="$(rand_pw 16)"
-  open_port "$PORT" udp; apply_singbox && show_links tuic
+  add_key tuic TUIC || return
+  need_core tuic; gen_cert; ask_port "TUIC (UDP)" "$KEY"
+  save_state "$KEY" PORT="$PORT" UUID="$(gen_uuid)" PASS="$(rand_pw 16)"
+  open_port "$PORT" udp; apply_singbox && show_links "$KEY"
 }
 add_anytls() {
-  confirm_overwrite anytls AnyTLS || return
-  need_core anytls; gen_cert; ask_port "AnyTLS" anytls
-  save_state anytls PORT="$PORT" PASS="$(rand_pw 24)"
-  open_port "$PORT" tcp; apply_singbox && show_links anytls
+  add_key anytls AnyTLS || return
+  need_core anytls; gen_cert; ask_port "AnyTLS" "$KEY"
+  save_state "$KEY" PORT="$PORT" PASS="$(rand_pw 24)"
+  open_port "$PORT" tcp; apply_singbox && show_links "$KEY"
 }
 add_ss() {
-  confirm_overwrite ss Shadowsocks || return
-  need_core ss; ask_port "Shadowsocks" ss
+  add_key ss Shadowsocks || return
+  need_core ss; ask_port "Shadowsocks" "$KEY"
   local m pw
   if [[ $NONINT == 1 ]]; then m=${METHOD:-2022-blake3-aes-128-gcm}
   else
@@ -1152,11 +1233,11 @@ add_ss() {
     case $(ask "请选择" 1) in 2) m=aes-256-gcm ;; 3) m=chacha20-ietf-poly1305 ;; *) m=2022-blake3-aes-128-gcm ;; esac
   fi
   if [[ $m == 2022-* ]]; then pw=$(openssl rand -base64 16); else pw=$(rand_pw 24); fi
-  save_state ss PORT="$PORT" METHOD="$m" PASS="$pw"
-  open_port "$PORT" both; apply_xray && show_links ss
+  save_state "$KEY" PORT="$PORT" METHOD="$m" PASS="$pw"
+  open_port "$PORT" both; apply_xray && show_links "$KEY"
 }
 add_argo() {
-  confirm_overwrite argo VLESS-Argo || return
+  add_key argo VLESS-Argo || return
   need_core argo; install_cloudflared
   local port token="" domain=""
   port=$(rand_port)
@@ -1197,9 +1278,10 @@ argo_domain() {   # 输出当前 Argo 域名
     done
     echo "$d" )
 }
-write_snell_conf() {
-  ( . "$STATE/snell.env"
-    cat >"$BASE/snell.conf" <<EOF
+write_snell_conf() {   # write_snell_conf 节点：每个 Snell 节点一个配置文件（snell.conf / snell-2.conf ...）和一个服务
+  local k=$1
+  ( . "$STATE/$k.env"
+    cat >"$BASE/$k.conf" <<EOF
 [snell-server]
 listen = 0.0.0.0:$PORT$( [[ $LISTEN_ALL == "::" ]] && echo ",[::]:$PORT")
 psk = $PSK
@@ -1207,28 +1289,29 @@ mode = $MODE
 dns-ip-preference = $(snell_pref)
 EOF
   )
-  chmod 600 "$BASE/snell.conf"
+  chmod 600 "$BASE/$k.conf"
 }
 add_snell() {
-  confirm_overwrite snell "Snell v6" || return
-  need_core snell; ask_port "Snell v6" snell
+  add_key snell "Snell v6" || return
+  need_core snell; ask_port "Snell v6" "$KEY"
   local psk mode; psk=$(rand_pw 32)
   mode=$(ask "模式 default/unshaped（客户端要一致）" "${MODE:-default}")
-  save_state snell PORT="$PORT" PSK="$psk" MODE="$mode"
-  write_snell_conf
-  open_port "$PORT" both; svc restart onekey-snell; sleep 1
-  [[ $(svc status onekey-snell) == active ]] || red "snell-server 启动失败"
-  show_links snell
+  save_state "$KEY" PORT="$PORT" PSK="$psk" MODE="$mode"
+  write_snell_conf "$KEY"
+  svc_write "onekey-$KEY" "$BIN_SNELL -c $BASE/$KEY.conf"
+  open_port "$PORT" both; svc restart "onekey-$KEY"; sleep 1
+  [[ $(svc status "onekey-$KEY") == active ]] || red "snell-server 启动失败"
+  show_links "$KEY"
 }
 
 # ---------------- 链接输出 ----------------
 NAME_PREFIX=${NAME_PREFIX:-$(hostname -s 2>/dev/null)}
 [[ -z $NAME_PREFIX || $NAME_PREFIX == localhost* ]] && NAME_PREFIX=onekey
-link_for() {   # link_for 协议 主机 -> 链接
-  local p=$1 h=$2 hb=$2
+link_for() {   # link_for 节点 主机 -> 链接（节点名 = 主机名-节点，如 vps-reality、vps-reality-2）
+  local k=$1 h=$2 hb=$2 p; p=$(ptype "$1")
   [[ $h == *:* ]] && hb="[$h]"
-  ( HOP=""; . "$STATE/$p.env"
-  local tag; tag=$(uri "$NAME_PREFIX-$p$( [[ $h == *:* ]] && echo -v6)")
+  ( HOP=""; . "$STATE/$k.env"
+  local tag; tag=$(uri "$NAME_PREFIX-$k$( [[ $h == *:* ]] && echo -v6)")
   local sni ins ti="" tt=""; read -r sni ins <<<"$(tls_opts "$h")"; sni=$(uri "$sni")
   [[ $ins == 1 ]] && { ti="&insecure=1&allowInsecure=1"; tt="&allow_insecure=1&allowInsecure=1"; }
   case $p in
@@ -1237,15 +1320,16 @@ link_for() {   # link_for 协议 主机 -> 链接
     tuic)    echo "tuic://$UUID:$PASS@$hb:$PORT?sni=$sni&alpn=h3&congestion_control=bbr&udp_relay_mode=native$tt#$tag" ;;
     anytls)  echo "anytls://$PASS@$hb:$PORT?sni=$sni$ti#$tag" ;;
     ss)      echo "ss://$(b64url "$METHOD:$PASS")@$hb:$PORT#$tag" ;;
-    snell)   echo "$NAME_PREFIX-snell$( [[ $h == *:* ]] && echo -v6) = snell, $h, $PORT, psk=$PSK, version=6, reuse=true$( [[ $MODE != default ]] && echo ", mode=$MODE")" ;;
+    snell)   echo "$NAME_PREFIX-$k$( [[ $h == *:* ]] && echo -v6) = snell, $h, $PORT, psk=$PSK, version=6, reuse=true$( [[ $MODE != default ]] && echo ", mode=$MODE")" ;;
   esac )
 }
 pretty() { case $1 in reality) echo VLESS-REALITY;; hy2) echo Hysteria2;; tuic) echo TUIC;; anytls) echo AnyTLS;; argo) echo VLESS-Argo;; ss) echo Shadowsocks;; snell) echo "Snell v6";; esac; }
 
 argo_link() { ( . "$STATE/argo.env"; echo "vless://$UUID@$1:443?encryption=none&security=tls&sni=$1&fp=chrome&type=ws&host=$1&path=$(uri "$WSPATH")#$(uri "$NAME_PREFIX-argo")" ); }
 
-ss_params() {   # SS 的明文参数：当中转落地时在 3x-ui 出站 / 其它面板里手动填
-  ( . "$STATE/ss.env"
+ss_params() {   # ss_params 节点：SS 的明文参数，当中转落地时在 3x-ui 出站 / 其它面板里手动填
+  local k=${1:-ss}
+  ( . "$STATE/$k.env"
     local hs; hs=$(link_hosts | sed 's/ /  或  /')
     echo "手动填写的参数（3x-ui 出站 / 中转落地用）："
     echo "  地址：$hs"
@@ -1254,18 +1338,19 @@ ss_params() {   # SS 的明文参数：当中转落地时在 3x-ui 出站 / 其�
     echo "  密码：$PASS"
     echo "  传输：TCP + UDP" )
   # 用 relay 脚本做中转时，复制这一行到中转机上运行即可（没装 relay 的话会先自动安装）
-  local l; l=$(link_for ss "$(link_hosts | awk '{print $1}')")
+  local l; l=$(link_for "$k" "$(link_hosts | awk '{print $1}')")
   echo "在中转机上一键加线路（relay 中转脚本，github.com/Aurivian11/relay）："
   echo "  command -v relay >/dev/null || bash <(curl -Ls $RELAY_URL) </dev/null; LAND='$l' relay add"
 }
 RELAY_URL=https://raw.githubusercontent.com/Aurivian11/relay/main/relay.sh
-show_links() {   # show_links [协议]  不带参数 = 全部
+show_links() {   # show_links [节点或协议...]  不带参数 = 全部；写协议名 = 这个协议的全部节点
   [[ -z $IP4$IP6 ]] && get_ip
-  local p list=("$@") l
-  [[ ${#list[@]} -eq 0 ]] && list=(reality hy2 tuic anytls argo ss snell)
-  for p in "${list[@]}"; do
-    has $p || continue
-    echo; blue "========== $(pretty $p) =========="
+  local a k p list=() l
+  if [[ $# -eq 0 ]]; then mapfile -t list < <(all_keys)
+  else for a in "$@"; do if [[ $a == *-* ]]; then has "$a" && list+=("$a"); else mapfile -t -O "${#list[@]}" list < <(keys_of "$a"); fi; done; fi
+  for k in "${list[@]}"; do
+    p=$(ptype "$k")
+    echo; blue "========== $(kname "$k") =========="
     if [[ $p == argo ]]; then
       local d; d=$(argo_domain)
       if [[ -z $d ]]; then red "Argo 域名还没拿到，稍后运行 onekey 再查看"; continue; fi
@@ -1273,17 +1358,17 @@ show_links() {   # show_links [协议]  不带参数 = 全部
       [[ $NONINT != 1 ]] && command -v qrencode >/dev/null && qrencode -t ANSIUTF8 "$l"
       continue
     fi
-    for h in $(link_hosts); do link_for $p "$h"; done
+    for h in $(link_hosts); do link_for "$k" "$h"; done
     if [[ $p == snell ]]; then yellow "（上面是 Surge 配置行，粘贴到 [Proxy] 段；Clash / 小火箭不支持 Snell v6）"
     elif [[ $NONINT != 1 ]] && command -v qrencode >/dev/null; then
-      qrencode -t ANSIUTF8 "$(link_for $p "$(link_hosts | awk '{print $1}')")"
+      qrencode -t ANSIUTF8 "$(link_for "$k" "$(link_hosts | awk '{print $1}')")"
     fi
     case $p in hy2|tuic|anytls)
       case $CERT_MODE in
         self) yellow "提示：使用自签证书，客户端需开启「跳过证书验证 / allowInsecure」（主菜单「证书设置」可换成 IP / 域名证书）" ;;
         *)    echo "证书：$(cert_label)，客户端正常验证证书，不用开跳过验证" ;;
       esac ;;
-    ss) ss_params ;;
+    ss) ss_params "$k" ;;
     esac
   done
   gen_clients
@@ -1307,9 +1392,9 @@ SUB_ENV=$BASE/sub.env
 WWW=$BASE/www
 sub_on() { [[ -f $SUB_ENV ]]; }
 
-clash_proxy() {   # clash_proxy 协议 主机 名称 -> 一行 YAML
-  local p=$1 h=$2 n=$3
-  ( HOP=""; . "$STATE/$p.env"
+clash_proxy() {   # clash_proxy 节点 主机 名称 -> 一行 YAML
+  local k=$1 h=$2 n=$3 p; p=$(ptype "$1")
+  ( HOP=""; . "$STATE/$k.env"
   local sni ins scv; read -r sni ins <<<"$(tls_opts "$h")"
   [[ $ins == 1 ]] && scv=true || scv=false
   case $p in
@@ -1324,22 +1409,23 @@ clash_proxy() {   # clash_proxy 协议 主机 名称 -> 一行 YAML
 
 gen_clients() {   # 生成 links.txt / clash.yaml / 订阅文件
   [[ -z $IP4$IP6 ]] && get_ip
-  local p h n d links="" proxies="" names=()
+  local p k h n d links="" proxies="" names=()
   for p in reality hy2 tuic anytls argo ss; do
-    has $p || continue
-    if [[ $p == argo ]]; then
-      d=$(argo_domain); [[ -n $d ]] || continue
-      n="$NAME_PREFIX-argo"; names+=("$n")
-      proxies+="$(clash_proxy argo "$d" "$n")"$'\n'; links+="$(argo_link "$d")"$'\n'
-      continue
-    fi
-    for h in $(link_hosts); do
-      n="$NAME_PREFIX-$p$( [[ $h == *:* ]] && echo -v6)"; names+=("$n")
-      proxies+="$(clash_proxy $p "$h" "$n")"$'\n'; links+="$(link_for $p "$h")"$'\n'
+    for k in $(keys_of "$p"); do
+      if [[ $p == argo ]]; then
+        d=$(argo_domain); [[ -n $d ]] || continue
+        n="$NAME_PREFIX-argo"; names+=("$n")
+        proxies+="$(clash_proxy argo "$d" "$n")"$'\n'; links+="$(argo_link "$d")"$'\n'
+        continue
+      fi
+      for h in $(link_hosts); do
+        n="$NAME_PREFIX-$k$( [[ $h == *:* ]] && echo -v6)"; names+=("$n")
+        proxies+="$(clash_proxy "$k" "$h" "$n")"$'\n'; links+="$(link_for "$k" "$h")"$'\n'
+      done
     done
   done
   # links.txt（含 Snell 的 Surge 行，给自己看 / 测试用）
-  { printf '%s' "$links"; if has snell; then for h in $(link_hosts); do link_for snell "$h"; done; fi; } >"$LINKS"
+  { printf '%s' "$links"; for k in $(keys_of snell); do for h in $(link_hosts); do link_for "$k" "$h"; done; done; } >"$LINKS"
   chmod 600 "$LINKS"
   if [[ ${#names[@]} -eq 0 ]]; then rm -f "$CLASH"; return; fi
   local list; list=$(printf '"%s", ' "${names[@]}"); list=${list%, }
@@ -1517,18 +1603,24 @@ sub_menu() {
 }
 
 # ---------------- 删除 / 卸载 / 其它 ----------------
-remove_proto() {
-  local p=$1
-  has $p || { yellow "$(pretty $p) 未安装"; return; }
-  rm -f "$STATE/$p.env"
+remove_proto() {   # remove_proto 节点（reality、reality-2 ...；只写协议名且只有一个节点时就删它）
+  local k=$1 p ks
+  if [[ -n $k ]] && ! has "$k" && has_type "$k"; then
+    mapfile -t ks < <(keys_of "$k")
+    if [[ ${#ks[@]} -eq 1 ]]; then k=${ks[0]}
+    else red "有 ${#ks[@]} 个 $(pretty "$k") 节点，要写清楚删哪个：${ks[*]}"; return 1; fi
+  fi
+  [[ -n $k ]] && has "$k" || { yellow "${k:-这个协议} 未安装"; return 1; }
+  p=$(ptype "$k")
+  rm -f "$STATE/$k.env"
   case $p in
-    snell) svc_remove onekey-snell; rm -f "$BASE/snell.conf" "$BIN_SNELL" ;;
+    snell) svc_remove "onekey-$k"; rm -f "$BASE/$k.conf"; has_type snell || rm -f "$BIN_SNELL" ;;
     argo)  svc_remove onekey-argo; rm -f "$ARGO_LOG" "$BIN_CF" ;;
-    hy2)   hop_apply; hop_service off ;;   # 端口跳跃规则跟着删
+    hy2)   hop_apply; hop_any || hop_service off ;;   # 这个节点的端口跳跃规则跟着删
   esac
   [[ $p != snell ]] && apply_core_of "$p"
   gen_clients >/dev/null 2>&1
-  green "$(pretty $p) 已删除（订阅和 Clash 配置已同步更新）"
+  green "$(kname "$k") 已删除（订阅和 Clash 配置已同步更新）"
   cert_release
 }
 
@@ -1536,6 +1628,7 @@ uninstall_all() {
   if [[ $NONINT != 1 ]]; then
     local a; read -r -p "确定卸载全部协议和程序？[Y/n]: " a || return; [[ $a == [nN] ]] && return
   fi
+  local k; for k in $(keys_of snell); do svc_remove "onekey-$k"; done
   svc_remove onekey-xray; svc_remove onekey-sb; svc_remove onekey-snell; svc_remove onekey-argo; svc_remove onekey-sub
   [[ -f /etc/sysctl.d/99-onekey-tcp.conf ]] && tcp_restore
   [[ $CERT_MODE == ip || $CERT_MODE == domain ]] && hub_leave "$(cert_main)"   # relay 等还在用的话证书继续续签；acme.sh 本身保留
@@ -1648,13 +1741,13 @@ tcp_menu() {
 
 status() {
   echo
-  local s
-  for s in onekey-xray onekey-sb onekey-snell onekey-argo; do
+  local s k
+  for s in onekey-xray onekey-sb $(keys_of snell | sed 's/^/onekey-/') onekey-argo; do
     { [[ -f /etc/systemd/system/$s.service ]] || [[ -f /etc/init.d/$s ]]; } || continue
     if [[ $(svc status $s) == active ]]; then green "$s：运行中"; else red "$s：未运行"; fi
   done
   echo "已安装协议："
-  local p; for p in reality hy2 tuic anytls argo ss snell; do has $p && echo "  - $(pretty $p)  端口 $( . "$STATE/$p.env"; echo "$PORT")"; done
+  for k in $(all_keys); do echo "  - $(kname "$k")  端口 $(kport "$k")$([[ -n $(hop_of "$k") ]] && echo "（端口跳跃 UDP $(hop_of "$k")）")"; done
   [[ -x $BIN_XRAY ]] && echo "Xray 版本：$(xray_cur)$(case ${XRAY_VER:-latest} in compat) echo "（兼容版，固定）";; latest) echo "（跟随最新版）";; *) echo "（固定版本）";; esac)"
   [[ -x $BIN_SB ]] && echo "sing-box 版本：$($BIN_SB version | head -1 | awk '{print $3}')"
   echo "拥塞控制：$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null)"
@@ -1664,7 +1757,6 @@ status() {
     elif ca_mode && cert_needed; then red "证书：文件不见了，每小时的检查会自动重新申请（也可在主菜单 11 手动申请）"
     else echo "证书：没有协议在用，已停止续签（再装 Hysteria2 / TUIC / AnyTLS 或开订阅时自动申请）"; fi
   fi
-  local hr; hr=$(hop_range); [[ -n $hr ]] && echo "Hysteria2 端口跳跃：UDP $hr"
   sub_on && echo "订阅：$(sub_https && echo HTTPS || echo HTTP)"
   cert_warn
   echo
@@ -1674,7 +1766,7 @@ restart_all() {
   ls "$STATE"/*.env >/dev/null 2>&1 || { yellow "还没有安装任何协议"; return; }
   [[ -f $XRAY_CONF ]] && svc restart onekey-xray
   [[ -f $SB_CONF ]] && svc restart onekey-sb
-  has snell && svc restart onekey-snell
+  local k; for k in $(keys_of snell); do svc restart "onekey-$k"; done
   has argo && { : >"$ARGO_LOG"; svc restart onekey-argo; }
   has argo && argo_domain >/dev/null
   gen_clients >/dev/null 2>&1
@@ -1691,15 +1783,13 @@ self_install() {
 # ---------------- 菜单 ----------------
 proto_menu() {
   echo
-  echo "请选择协议："
+  echo "请选择协议（同一协议可以加多个节点，每个节点单独的端口和密码；Argo 只能一个）："
   echo
-  echo "  1) VLESS-REALITY"
-  echo "  2) Hysteria2"
-  echo "  3) TUIC"
-  echo "  4) AnyTLS"
-  echo "  5) VLESS-Argo"
-  echo "  6) Shadowsocks"
-  echo "  7) Snell v6"
+  local i=1 p n
+  for p in reality hy2 tuic anytls argo ss snell; do
+    n=$(keys_of "$p" | wc -l)
+    printf '  %d) %s%s\n' "$i" "$(pretty "$p")" "$( (( n > 0 )) && echo "（已有 $n 个）")"; i=$((i + 1))
+  done
   echo "  0) 返回"
   echo
   local c; read -r -p "请选择 [0-7]: " c || return
@@ -1708,21 +1798,15 @@ proto_menu() {
     5) add_argo ;; 6) add_ss ;; 7) add_snell ;; *) return ;;
   esac
 }
-pick_proto() {   # 让用户从已安装的协议里选一个
-  local arr=() p i=1
-  for p in reality hy2 tuic anytls argo ss snell; do has $p && arr+=("$p"); done
-  [[ ${#arr[@]} -eq 0 ]] && { yellow "还没有安装任何协议"; return 1; }
-  for p in "${arr[@]}"; do echo "  $i) $(pretty $p)"; i=$((i+1)); done
-  local c; read -r -p "请选择: " c || return 1
-  [[ $c =~ ^[0-9]+$ ]] && (( c>=1 && c<=${#arr[@]} )) || return 1
-  PICKED=${arr[$((c-1))]}
+pick_proto() {   # 让用户从已安装的节点里选一个（删除用，只有一个也列出来确认）
+  pick_key $(all_keys)
 }
 main_menu() {
   while :; do
     echo
     blue "=========== OneKey 多协议节点脚本 v$ONEKEY_VER ==========="
     cert_warn
-    echo "  1) 安装 / 添加协议"
+    echo "  1) 安装 / 添加协议（同一协议可加多个节点）"
     echo "  2) 查看节点链接"
     echo "  3) 订阅链接（小火箭 / Clash）"
     echo "  4) IP 设置（IPv4 / IPv6）"
@@ -1761,13 +1845,14 @@ main_menu() {
 usage() {
   cat <<EOF
 用法：onekey                 打开菜单
-      onekey add <协议>      非交互安装（reality|hy2|tuic|anytls|argo|ss|snell）
+      onekey add <协议>      非交互安装（reality|hy2|tuic|anytls|argo|ss|snell）；已有这个协议时覆盖第 1 个，
+                             加 NEW=1 则再加一个新节点（如 NEW=1 onekey add reality → reality-2）
                              可用环境变量：PORT_SET= SNI= METHOD= MODE= IP_MODE=4|6|both
                              XRAY_VER=compat|latest|v26.6.27（第一次装 Xray 的版本，默认 compat）
                              CERT=ip|domain|self DOMAIN=（证书，默认 ip）
                              HOP_RANGE=on|20000-29999（Hysteria2 端口跳跃）
-      onekey links           查看全部链接
-      onekey remove <协议>   删除协议
+      onekey links [节点]    查看全部链接（或某个节点 / 某个协议的全部节点）
+      onekey remove <节点>   删除节点（reality、reality-2 ...；onekey status 里能看到全部节点）
       onekey status          运行状态
       onekey bbr             开启 BBR
       onekey tcp [show|restore]  TCP 调优 / 查看 / 恢复
@@ -1781,7 +1866,8 @@ usage() {
       onekey cert domain <域名>  换成域名证书
       onekey cert self       换成自签证书
       onekey cert renew      立即续签
-      onekey hop [on|20000-29999|off]  Hysteria2 端口跳跃：开启（默认范围 / 指定范围）/ 关闭
+      onekey hop [on|20000-29999|off] [编号]  Hysteria2 端口跳跃：开启（默认范围 / 指定范围）/ 关闭；
+                             有多个 Hysteria2 时后面写编号（如 onekey hop on 2），不写 = 第 1 个
       onekey update          更新脚本（节点不变）
       onekey update-core     更新内核（sing-box 最新版；Xray 按版本设置）
       onekey xray [compat|latest|v26.6.27]  查看 / 切换 Xray 版本（compat = REALITY 对所有内核客户端都能连的 $XRAY_COMPAT）
@@ -1795,7 +1881,7 @@ case $1 in
   "" ) install_deps; self_install; main_menu ;;
   add) NONINT=1; install_deps; self_install
        case $2 in reality|hy2|tuic|anytls|argo|ss|snell) "add_$2" ;; *) usage; exit 1 ;; esac ;;
-  links) NONINT=1 show_links ;;
+  links) NONINT=1 show_links "${@:2}" ;;
   remove) remove_proto "$2" ;;
   status) status ;;
   bbr) enable_bbr ;;
@@ -1814,8 +1900,9 @@ case $1 in
         esac ;;
   hop) case $2 in
          apply) hop_apply ;;   # onekey-hop 服务开机调用
-         on|off|*-*) hop_set "$2" ;;
-         *) r=$(hop_range); echo "Hysteria2 端口跳跃：${r:-未开启}" ;;
+         on|off|*-*) hop_set "$(hy2_key "$3")" "$2" ;;
+         *) has_type hy2 || { echo "还没有安装 Hysteria2"; exit 0; }
+            for k in $(keys_of hy2); do r=$(hop_of "$k"); echo "$(kname "$k") 端口跳跃：${r:-未开启}"; done ;;
        esac ;;
   update) self_update "$2" ;;
   update-core) update_cores ;;

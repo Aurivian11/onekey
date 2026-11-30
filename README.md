@@ -4,6 +4,7 @@
 
 - **7 种协议**：VLESS-REALITY、Hysteria2、TUIC、AnyTLS、VLESS-Argo、Shadowsocks、Snell v6
 - **双内核按需安装**：Xray 支持的协议用 Xray，不支持的用 sing-box；选了协议才下载内核，不用了自动删除；**Xray 版本可选**（兼容版 v26.6.27 / 最新版 / 指定版本）
+- **同一协议可加多个节点**：比如 3 个 REALITY，每个单独的端口和密码，一个被封还有别的，也可以单独分给别人、单独删除（Argo 只能一个）
 - **随机端口**（10000–60000），自动避开已占用端口
 - **IPv4 / IPv6 可选**：节点链接用 IPv4 + IPv6 / 只用 IPv4 / 只用 IPv6；出站可选优先或只用 IPv4 / IPv6
 - **三种证书**：域名证书 / IP 证书（默认，Let's Encrypt，自动续签，和 3x-ui 一样）/ 自签证书；80 端口不行自动改用 443 验证，快过期时菜单里红字提醒
@@ -46,6 +47,25 @@ bash <(curl -Ls https://raw.githubusercontent.com/Aurivian11/onekey/main/install
 | Snell v6 | 官方 snell-server | TCP | 仅 Surge 等支持 Snell v6 的客户端 |
 
 内核只在选择对应协议时下载（Xray / sing-box 来自 GitHub 官方 Release，snell-server 来自 dl.nssurge.com，cloudflared 来自 Cloudflare 官方 Release）；某个内核不再被任何协议使用时会被自动删除。
+
+## 同一协议多个节点
+
+菜单 **1** 选一个已经装过的协议时，会问：
+
+```
+已有 1 个 VLESS-REALITY 节点：VLESS-REALITY（端口 34412）
+  1) 再加一个（新端口、新密码，原来的节点不变）
+  2) 覆盖重装已有的（旧链接和密码作废）
+  0) 返回
+```
+
+- 直接回车就是**再加一个**。新节点有自己的端口、密码（REALITY 还有自己的密钥），和原来的节点互不影响。
+- 节点按编号区分：第 1 个叫 `主机名-reality`，之后是 `主机名-reality-2`、`主机名-reality-3`……链接、Clash 配置、订阅里都带编号；菜单 2 查看链接、菜单 5 删除时也按编号列出。
+- 删除某个节点不影响同协议的其它节点；同一协议的节点都删光了，用到的内核才会删除。
+- 每个 Hysteria2 节点可以单独开端口跳跃，范围自动错开（第 1 个 20000–29999，第 2 个用下一段没冲突的）。
+- 每个 Snell 节点是一个单独的 `snell-server` 服务（`onekey-snell`、`onekey-snell-2`……）。
+- VLESS-Argo 只能有一个（一条 Cloudflare 隧道对一个节点）。
+- 旧版装的节点升级后就是「第 1 个」，链接不变。
 
 ## 导入客户端
 
@@ -117,6 +137,7 @@ bash <(curl -Ls https://raw.githubusercontent.com/Aurivian11/onekey/main/install
 
 - 用 nftables 把一段 UDP 端口（默认 20000–29999，和其它协议的端口冲突时自动换一段）全部转给 Hysteria2 的端口，客户端每隔一段时间换一个端口连接，不容易被针对单个端口限速或封锁。
 - 链接里加 `mport=范围`，Clash 配置里加 `ports` 和 `hop-interval`；支持的客户端（Clash Meta / mihomo、sing-box、v2rayN 等）会自动轮换端口，不支持的照常用单端口。
+- 有多个 Hysteria2 节点时每个单独设置，范围不能重叠（脚本会检查）；菜单 12 先选节点，命令行在后面写编号，如 `onekey hop on 2`。
 - 规则由 `onekey-hop` 服务开机自动加载；删除 Hysteria2 或卸载时自动清除。
 - **服务商的安全组 / 防火墙要放行这一段 UDP 端口。**
 - 部分 OpenVZ / LXC 小鸡不能用 nftables，这时无法开启，Hysteria2 照常用单端口。
@@ -168,7 +189,8 @@ onekey xray v26.3.27        # 换成指定版本
 
 ```bash
 onekey                      # 打开菜单
-onekey add reality          # 非交互安装：reality | hy2 | tuic | anytls | argo | ss | snell
+onekey add reality          # 非交互安装：reality | hy2 | tuic | anytls | argo | ss | snell（已有时覆盖第 1 个）
+NEW=1 onekey add reality    # 已有 REALITY 时再加一个新节点（reality-2、reality-3 ...）
 PORT_SET=443 onekey add reality
 METHOD=aes-256-gcm onekey add ss
 SNI=www.microsoft.com onekey add reality
@@ -177,10 +199,10 @@ CERT=self onekey add tuic       # 第一次装 Hysteria2 / TUIC / AnyTLS 时指�
 CERT=domain DOMAIN=example.com onekey add hy2
 HOP_RANGE=on onekey add hy2     # 安装 Hysteria2 时开启端口跳跃（on 用默认范围，也可写 20000-29999）
 XRAY_VER=latest onekey add reality  # 第一次装 Xray 时指定版本（compat 默认 | latest | v26.x.y）
-onekey links                # 查看全部链接
+onekey links                # 查看全部链接（onekey links reality-2 只看一个节点，onekey links hy2 看全部 Hysteria2）
 onekey sub                  # 开启订阅 / 查看订阅地址（sub reset 换地址，sub off 关闭）
 onekey clash                # 输出 Clash 配置
-onekey remove hy2           # 删除某个协议
+onekey remove hy2           # 删除节点（第 2 个写 hy2-2；onekey status 里能看到全部节点）
 onekey status               # 运行状态
 onekey tcp                  # TCP 调优（tcp show 查看，tcp restore 恢复）
 onekey bbr                  # 只开 BBR
@@ -191,7 +213,7 @@ onekey ip out prefer6       # 出站优先 IPv6（auto | prefer4 | prefer6 | onl
 onekey cert                 # 查看证书和到期时间
 onekey cert ip              # 换成 IP 证书（domain <域名> 换域名证书，self 换自签）
 onekey cert renew           # 立即续签
-onekey hop on               # Hysteria2 端口跳跃：on 默认范围 / 20000-29999 指定范围 / off 关闭
+onekey hop on               # Hysteria2 端口跳跃：on 默认范围 / 20000-29999 指定范围 / off 关闭（第 2 个：onekey hop on 2）
 onekey update               # 更新脚本
 onekey update-core          # 更新内核（Xray 按版本设置）
 onekey xray compat          # Xray 换成兼容版 v26.6.27（latest 最新版，或写具体版本号）
@@ -231,8 +253,8 @@ bash test_links.sh
 | `/etc/onekey/` | 各协议参数、内核配置、证书、链接、Clash 配置、订阅文件（权限 600） |
 | `/usr/local/bin/onekey` | 菜单命令 |
 | `/usr/local/bin/xray`、`sing-box`、`snell-server`、`cloudflared` | 按需安装的内核 |
-| `onekey-xray` / `onekey-sb` / `onekey-snell` / `onekey-argo` / `onekey-sub` / `onekey-hop` | 系统服务 |
-| root 的 crontab | `onekey cert cron` 每天检查一次证书（只在用 IP / 域名证书时存在） |
+| `onekey-xray` / `onekey-sb` / `onekey-snell`（多个 Snell 时还有 `onekey-snell-2`……）/ `onekey-argo` / `onekey-sub` / `onekey-hop` | 系统服务 |
+| root 的 crontab | `onekey cert cron` 每小时检查一次证书（只在用 IP / 域名证书时存在） |
 | `/etc/sysctl.d/99-onekey-tcp.conf` | TCP 调优参数 |
 | `/etc/ipcert/` | onekey / relay 自己申请的证书（共用）和续签后的重启脚本；没有程序用了会自动删除 |
 | `/root/.acme.sh/` | acme.sh（证书的申请和续签；卸载时只删本脚本自己申请且没人再用的证书记录，acme.sh 和 3x-ui 等的证书不动） |
