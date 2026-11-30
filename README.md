@@ -4,7 +4,7 @@
 
 - **7 种协议**：VLESS-REALITY、Hysteria2、TUIC、AnyTLS、VLESS-Argo、Shadowsocks、Snell v6
 - **双内核按需安装**：Xray 支持的协议用 Xray，不支持的用 sing-box；选了协议才下载内核，不用了自动删除；**Xray 版本可选**（兼容版 v26.6.27 / 最新版 / 指定版本）
-- **同一协议可加多个节点**：比如 3 个 REALITY，每个单独的端口和密码，一个被封还有别的，也可以单独分给别人、单独删除（Argo 只能一个）
+- **同一协议可加多个节点**：比如 3 个 REALITY，每个单独的端口和密码，一个被封还有别的，也可以单独分给别人、单独删除（Argo 只能一个）；**安装时可以给节点起名字**
 - **随机端口**（10000–60000），自动避开已占用端口
 - **IPv4 / IPv6 可选**：节点链接用 IPv4 + IPv6 / 只用 IPv4 / 只用 IPv6；出站可选优先或只用 IPv4 / IPv6
 - **三种证书**：域名证书 / IP 证书（默认，Let's Encrypt，自动续签，和 3x-ui 一样）/ 自签证书；80 端口不行自动改用 443 验证，快过期时菜单里红字提醒
@@ -26,7 +26,7 @@ bash <(curl -Ls https://raw.githubusercontent.com/Aurivian11/onekey/main/install
 
 装好后，以后在服务器上输入 `onekey` 就能打开菜单。
 
-1. 选 **1 安装 / 添加协议**，选协议，端口直接回车（随机）。
+1. 选 **1 安装 / 添加协议**，选协议，端口直接回车（随机），最后可以给节点起个名字（显示在客户端里，比如「香港-REALITY」；直接回车用默认的「主机名-协议」）。
 2. 安装完自动显示每个节点的链接和二维码，小火箭直接扫码导入。
 3. Clash 用户：查看链接时按回车开启订阅，会显示 Clash 订阅地址、`clash://` 一键导入链接和二维码（菜单 3 也能随时查看）。
 
@@ -60,7 +60,8 @@ bash <(curl -Ls https://raw.githubusercontent.com/Aurivian11/onekey/main/install
 ```
 
 - 直接回车就是**再加一个**。新节点有自己的端口、密码（REALITY 还有自己的密钥），和原来的节点互不影响。
-- 节点按编号区分：第 1 个叫 `主机名-reality`，之后是 `主机名-reality-2`、`主机名-reality-3`……链接、Clash 配置、订阅里都带编号；菜单 2 查看链接、菜单 5 删除时也按编号列出。
+- 节点按编号区分：reality、reality-2、reality-3……菜单 2 查看链接、菜单 5 删除时按编号列出，并显示每个节点的名称。
+- **安装时可以起名字**（显示在客户端里，中文也行），比如「香港-1」「给朋友的」。直接回车就用默认名字 `主机名-reality`、`主机名-reality-2`……名字不能和别的节点重复；引号、逗号、`=`、`#` 会被自动去掉（它们会弄坏链接或 Clash / Surge 配置）。覆盖重装时默认沿用原来的名字。
 - 删除某个节点不影响同协议的其它节点；同一协议的节点都删光了，用到的内核才会删除。
 - 每个 Hysteria2 节点可以单独开端口跳跃，范围自动错开（第 1 个 20000–29999，第 2 个用下一段没冲突的）。
 - 每个 Snell 节点是一个单独的 `snell-server` 服务（`onekey-snell`、`onekey-snell-2`……）。
@@ -191,6 +192,7 @@ onekey xray v26.3.27        # 换成指定版本
 onekey                      # 打开菜单
 onekey add reality          # 非交互安装：reality | hy2 | tuic | anytls | argo | ss | snell（已有时覆盖第 1 个）
 NEW=1 onekey add reality    # 已有 REALITY 时再加一个新节点（reality-2、reality-3 ...）
+NAME=香港-1 onekey add reality   # 指定节点名称（显示在客户端里；不写 = 主机名-协议）
 PORT_SET=443 onekey add reality
 METHOD=aes-256-gcm onekey add ss
 SNI=www.microsoft.com onekey add reality

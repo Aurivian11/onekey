@@ -11,7 +11,7 @@
 set -o pipefail
 export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:$PATH"   # cron 里 PATH 很短，找不到 nft / ufw / rc-service 等
 
-ONEKEY_VER="1.5.0"
+ONEKEY_VER="1.6.0"
 # 一键安装时脚本会从这里下载自己，安装成 onekey 命令
 SCRIPT_URL="${ONEKEY_URL:-https://raw.githubusercontent.com/Aurivian11/onekey/main/install.sh}"
 
@@ -864,13 +864,42 @@ all_keys() { local p; for p in "${PROTOS[@]}"; do keys_of "$p"; done; }
 next_key() { has "$1" || { echo "$1"; return; }; local n=2; while has "$1-$n"; do n=$((n + 1)); done; echo "$1-$n"; }
 kname() { echo "$(pretty "$(ptype "$1")")$([[ $1 == *-* ]] && echo " #${1#*-}")"; }   # VLESS-REALITY / VLESS-REALITY #2
 kport() { ( PORT=""; . "$STATE/$1.env"; echo "$PORT" ); }
+# 节点名称（客户端里显示的名字）：安装时可以起名字，存在节点文件的 NAME 里；没起就是「主机名-节点」，如 vps-reality-2
+node_name() { ( NAME=""; . "$STATE/$1.env"; echo "${NAME:-$NAME_PREFIX-$1}" ); }
+clean_name() {   # 去掉会弄坏链接 / Clash / Surge 配置的字符，去掉首尾空格
+  local n=${1//[\"\'\\,=#]/}
+  n=${n#"${n%%[![:space:]]*}"}; n=${n%"${n##*[![:space:]]}"}
+  echo "$n"
+}
+name_taken() {   # name_taken 名字 [不算哪个节点]：和别的节点重名（也算上 IPv6 那条的「名字-v6」）
+  local n=$1 k o
+  for k in $(all_keys); do
+    [[ $k == "${2:-}" ]] && continue
+    o=$(node_name "$k")
+    [[ $n == "$o" || $n == "$o-v6" || $n-v6 == "$o" ]] && return 0
+  done
+  return 1
+}
+ask_name() {   # ask_name 节点 -> NODE_NAME（存进节点文件；和默认一样时存空，以后改主机名跟着变）。环境变量 NAME= 可直接指定
+  local k=$1 def n
+  def=$NAME_PREFIX-$k; has "$k" && def=$(node_name "$k")   # 覆盖重装时默认沿用原来的名字
+  while :; do
+    if [[ $NONINT == 1 ]]; then n=${NAME:-$def}
+    else read -r -p "节点名称（显示在客户端里，直接回车用 $def）: " n || n=""; fi
+    n=$(clean_name "${n:-$def}"); [[ -n $n ]] || n=$def
+    if name_taken "$n" "$k"; then red "名称「$n」和已有节点重复，换一个"; [[ $NONINT == 1 ]] && die "节点名称重复：$n"; continue; fi
+    break
+  done
+  [[ $n == "$NAME_PREFIX-$k" ]] && n=""
+  NODE_NAME=$n
+}
 pick_key() {   # pick_key [-1] 节点...：让用户选一个 -> PICKED（-1：只有一个时直接选它）
   local auto=0 arr k i=1 c
   [[ $1 == -1 ]] && { auto=1; shift; }
   arr=("$@")
   [[ ${#arr[@]} -eq 0 ]] && { yellow "还没有安装任何协议"; return 1; }
   [[ $auto == 1 && ${#arr[@]} -eq 1 ]] && { PICKED=${arr[0]}; return 0; }
-  for k in "${arr[@]}"; do echo "  $i) $(kname "$k")  端口 $(kport "$k")"; i=$((i + 1)); done
+  for k in "${arr[@]}"; do echo "  $i) $(kname "$k")  端口 $(kport "$k")  名称 $(node_name "$k")"; i=$((i + 1)); done
   read -r -p "请选择: " c || return 1
   [[ $c =~ ^[0-9]+$ ]] && (( c >= 1 && c <= ${#arr[@]} )) || return 1
   PICKED=${arr[$((c - 1))]}
@@ -1191,8 +1220,8 @@ add_reality() {
   add_key reality VLESS-REALITY || return
   need_core reality; ask_port "VLESS-REALITY" "$KEY"
   local sni kp; sni=$(ask "伪装域名 (SNI)" "${SNI:-$DEF_REALITY_SNI}")
-  kp=$(gen_x25519)
-  save_state "$KEY" PORT="$PORT" UUID="$(gen_uuid)" SNI="$sni" PRIV="${kp%% *}" PUB="${kp##* }" SID="$(rand_hex 8)"
+  kp=$(gen_x25519); ask_name "$KEY"
+  save_state "$KEY" PORT="$PORT" UUID="$(gen_uuid)" SNI="$sni" PRIV="${kp%% *}" PUB="${kp##* }" SID="$(rand_hex 8)" NAME="$NODE_NAME"
   open_port "$PORT" tcp; apply_xray && show_links "$KEY"
 }
 add_hy2() {
@@ -1203,21 +1232,22 @@ add_hy2() {
     local a; read -r -p "开启端口跳跃？（一段 UDP 端口都转给 Hysteria2，不容易被针对单个端口限速）[Y/n]: " a || a=n
     [[ $a != [nN] ]] && hop=$(ask "端口范围" "$(hop_default "$PORT" "$KEY")")
   fi
-  save_state "$KEY" PORT="$PORT" PASS="$(rand_pw 24)"
+  ask_name "$KEY"
+  save_state "$KEY" PORT="$PORT" PASS="$(rand_pw 24)" NAME="$NODE_NAME"
   open_port "$PORT" udp
   if [[ -n $hop && $hop != off ]]; then hop_set "$KEY" "$hop" || yellow "端口跳跃没开成，Hysteria2 照常用单端口"; else hop_set "$KEY" off >/dev/null 2>&1; fi
   apply_xray && show_links "$KEY"
 }
 add_tuic() {
   add_key tuic TUIC || return
-  need_core tuic; gen_cert; ask_port "TUIC (UDP)" "$KEY"
-  save_state "$KEY" PORT="$PORT" UUID="$(gen_uuid)" PASS="$(rand_pw 16)"
+  need_core tuic; gen_cert; ask_port "TUIC (UDP)" "$KEY"; ask_name "$KEY"
+  save_state "$KEY" PORT="$PORT" UUID="$(gen_uuid)" PASS="$(rand_pw 16)" NAME="$NODE_NAME"
   open_port "$PORT" udp; apply_singbox && show_links "$KEY"
 }
 add_anytls() {
   add_key anytls AnyTLS || return
-  need_core anytls; gen_cert; ask_port "AnyTLS" "$KEY"
-  save_state "$KEY" PORT="$PORT" PASS="$(rand_pw 24)"
+  need_core anytls; gen_cert; ask_port "AnyTLS" "$KEY"; ask_name "$KEY"
+  save_state "$KEY" PORT="$PORT" PASS="$(rand_pw 24)" NAME="$NODE_NAME"
   open_port "$PORT" tcp; apply_singbox && show_links "$KEY"
 }
 add_ss() {
@@ -1233,7 +1263,8 @@ add_ss() {
     case $(ask "请选择" 1) in 2) m=aes-256-gcm ;; 3) m=chacha20-ietf-poly1305 ;; *) m=2022-blake3-aes-128-gcm ;; esac
   fi
   if [[ $m == 2022-* ]]; then pw=$(openssl rand -base64 16); else pw=$(rand_pw 24); fi
-  save_state "$KEY" PORT="$PORT" METHOD="$m" PASS="$pw"
+  ask_name "$KEY"
+  save_state "$KEY" PORT="$PORT" METHOD="$m" PASS="$pw" NAME="$NODE_NAME"
   open_port "$PORT" both; apply_xray && show_links "$KEY"
 }
 add_argo() {
@@ -1251,7 +1282,8 @@ add_argo() {
       yellow "请在 Cloudflare 后台把该域名的服务指向 http://localhost:$port"
     fi
   fi
-  save_state argo PORT="$port" UUID="$(gen_uuid)" WSPATH="/$(rand_hex 6)" TOKEN="$token" DOMAIN="$domain"
+  ask_name argo
+  save_state argo PORT="$port" UUID="$(gen_uuid)" WSPATH="/$(rand_hex 6)" TOKEN="$token" DOMAIN="$domain" NAME="$NODE_NAME"
   apply_xray || return
   argo_service
   show_links argo
@@ -1296,7 +1328,8 @@ add_snell() {
   need_core snell; ask_port "Snell v6" "$KEY"
   local psk mode; psk=$(rand_pw 32)
   mode=$(ask "模式 default/unshaped（客户端要一致）" "${MODE:-default}")
-  save_state "$KEY" PORT="$PORT" PSK="$psk" MODE="$mode"
+  ask_name "$KEY"
+  save_state "$KEY" PORT="$PORT" PSK="$psk" MODE="$mode" NAME="$NODE_NAME"
   write_snell_conf "$KEY"
   svc_write "onekey-$KEY" "$BIN_SNELL -c $BASE/$KEY.conf"
   open_port "$PORT" both; svc restart "onekey-$KEY"; sleep 1
@@ -1310,8 +1343,9 @@ NAME_PREFIX=${NAME_PREFIX:-$(hostname -s 2>/dev/null)}
 link_for() {   # link_for 节点 主机 -> 链接（节点名 = 主机名-节点，如 vps-reality、vps-reality-2）
   local k=$1 h=$2 hb=$2 p; p=$(ptype "$1")
   [[ $h == *:* ]] && hb="[$h]"
-  ( HOP=""; . "$STATE/$k.env"
-  local tag; tag=$(uri "$NAME_PREFIX-$k$( [[ $h == *:* ]] && echo -v6)")
+  ( HOP=""; NAME=""; . "$STATE/$k.env"
+  local nm=${NAME:-$NAME_PREFIX-$k}$( [[ $h == *:* ]] && echo -v6)
+  local tag; tag=$(uri "$nm")
   local sni ins ti="" tt=""; read -r sni ins <<<"$(tls_opts "$h")"; sni=$(uri "$sni")
   [[ $ins == 1 ]] && { ti="&insecure=1&allowInsecure=1"; tt="&allow_insecure=1&allowInsecure=1"; }
   case $p in
@@ -1320,12 +1354,12 @@ link_for() {   # link_for 节点 主机 -> 链接（节点名 = 主机名-节点
     tuic)    echo "tuic://$UUID:$PASS@$hb:$PORT?sni=$sni&alpn=h3&congestion_control=bbr&udp_relay_mode=native$tt#$tag" ;;
     anytls)  echo "anytls://$PASS@$hb:$PORT?sni=$sni$ti#$tag" ;;
     ss)      echo "ss://$(b64url "$METHOD:$PASS")@$hb:$PORT#$tag" ;;
-    snell)   echo "$NAME_PREFIX-$k$( [[ $h == *:* ]] && echo -v6) = snell, $h, $PORT, psk=$PSK, version=6, reuse=true$( [[ $MODE != default ]] && echo ", mode=$MODE")" ;;
+    snell)   echo "$nm = snell, $h, $PORT, psk=$PSK, version=6, reuse=true$( [[ $MODE != default ]] && echo ", mode=$MODE")" ;;
   esac )
 }
 pretty() { case $1 in reality) echo VLESS-REALITY;; hy2) echo Hysteria2;; tuic) echo TUIC;; anytls) echo AnyTLS;; argo) echo VLESS-Argo;; ss) echo Shadowsocks;; snell) echo "Snell v6";; esac; }
 
-argo_link() { ( . "$STATE/argo.env"; echo "vless://$UUID@$1:443?encryption=none&security=tls&sni=$1&fp=chrome&type=ws&host=$1&path=$(uri "$WSPATH")#$(uri "$NAME_PREFIX-argo")" ); }
+argo_link() { ( . "$STATE/argo.env"; echo "vless://$UUID@$1:443?encryption=none&security=tls&sni=$1&fp=chrome&type=ws&host=$1&path=$(uri "$WSPATH")#$(uri "$(node_name argo)")" ); }
 
 ss_params() {   # ss_params 节点：SS 的明文参数，当中转落地时在 3x-ui 出站 / 其它面板里手动填
   local k=${1:-ss}
@@ -1350,7 +1384,7 @@ show_links() {   # show_links [节点或协议...]  不带参数 = 全部；写�
   else for a in "$@"; do if [[ $a == *-* ]]; then has "$a" && list+=("$a"); else mapfile -t -O "${#list[@]}" list < <(keys_of "$a"); fi; done; fi
   for k in "${list[@]}"; do
     p=$(ptype "$k")
-    echo; blue "========== $(kname "$k") =========="
+    echo; blue "========== $(kname "$k")：$(node_name "$k") =========="
     if [[ $p == argo ]]; then
       local d; d=$(argo_domain)
       if [[ -z $d ]]; then red "Argo 域名还没拿到，稍后运行 onekey 再查看"; continue; fi
@@ -1414,12 +1448,12 @@ gen_clients() {   # 生成 links.txt / clash.yaml / 订阅文件
     for k in $(keys_of "$p"); do
       if [[ $p == argo ]]; then
         d=$(argo_domain); [[ -n $d ]] || continue
-        n="$NAME_PREFIX-argo"; names+=("$n")
+        n=$(node_name argo); names+=("$n")
         proxies+="$(clash_proxy argo "$d" "$n")"$'\n'; links+="$(argo_link "$d")"$'\n'
         continue
       fi
       for h in $(link_hosts); do
-        n="$NAME_PREFIX-$k$( [[ $h == *:* ]] && echo -v6)"; names+=("$n")
+        n="$(node_name "$k")$( [[ $h == *:* ]] && echo -v6)"; names+=("$n")
         proxies+="$(clash_proxy "$k" "$h" "$n")"$'\n'; links+="$(link_for "$k" "$h")"$'\n'
       done
     done
@@ -1747,7 +1781,7 @@ status() {
     if [[ $(svc status $s) == active ]]; then green "$s：运行中"; else red "$s：未运行"; fi
   done
   echo "已安装协议："
-  for k in $(all_keys); do echo "  - $(kname "$k")  端口 $(kport "$k")$([[ -n $(hop_of "$k") ]] && echo "（端口跳跃 UDP $(hop_of "$k")）")"; done
+  for k in $(all_keys); do echo "  - $(kname "$k")  端口 $(kport "$k")  名称 $(node_name "$k")$([[ -n $(hop_of "$k") ]] && echo "（端口跳跃 UDP $(hop_of "$k")）")"; done
   [[ -x $BIN_XRAY ]] && echo "Xray 版本：$(xray_cur)$(case ${XRAY_VER:-latest} in compat) echo "（兼容版，固定）";; latest) echo "（跟随最新版）";; *) echo "（固定版本）";; esac)"
   [[ -x $BIN_SB ]] && echo "sing-box 版本：$($BIN_SB version | head -1 | awk '{print $3}')"
   echo "拥塞控制：$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null)"
@@ -1847,6 +1881,7 @@ usage() {
 用法：onekey                 打开菜单
       onekey add <协议>      非交互安装（reality|hy2|tuic|anytls|argo|ss|snell）；已有这个协议时覆盖第 1 个，
                              加 NEW=1 则再加一个新节点（如 NEW=1 onekey add reality → reality-2）
+                             NAME=节点名称（显示在客户端里，不写 = 主机名-协议）
                              可用环境变量：PORT_SET= SNI= METHOD= MODE= IP_MODE=4|6|both
                              XRAY_VER=compat|latest|v26.6.27（第一次装 Xray 的版本，默认 compat）
                              CERT=ip|domain|self DOMAIN=（证书，默认 ip）
